@@ -1,7 +1,26 @@
 /* global Phaser */
 import { LEVELS } from '../levels.js';
 import { audio } from '../audio.js';
+import { progress } from '../progress.js';
+import { JUMP_BUFFER_MS } from '../input-rules.js';
 import { BASE_W, BASE_H, SS_LADDER, getSS, setSS, isCalibrated, setCalibrated } from '../config.js';
+import {
+  World,
+  Player,
+  stepPlayer,
+  PLAYER_X,
+  PLAYER_SIZE,
+  HALF,
+  GROUND_HEIGHT,
+  GROUND_TOP,
+  CEILING_FLOOR,
+  SPEED,
+  FIXED_MS,
+  BLOCK,
+  PLAT_T,
+  CEIL_TEETH,
+  ORB_R,
+} from '../sim.js';
 
 // Adaptive supersample probe thresholds. Promote (sharper) only while comfortably
 // above PROMOTE; demote (safety net, always on) the moment we sit below DEMOTE. The
@@ -11,58 +30,26 @@ const FPS_PROMOTE = 58;
 const FPS_DEMOTE = 50;
 const PROBE_WINDOW = 150;
 
-const PLAYER_X = 160;
-const PLAYER_SIZE = 40;
-const HALF = PLAYER_SIZE / 2;
-const GROUND_HEIGHT = 60;
-
-// Constant fast scroll. Difficulty comes from obstacle TYPES, not speed.
-const SPEED = 620;
-const GRAVITY = 4300;
-const JUMP_V = -900; // apex ~94px (~2.3 blocks), airtime ~0.42s, jump ~5.7 blocks
-const SPIN_RATE = 600;
-
-// Physics runs on a FIXED timestep, decoupled from the display refresh rate, then the
-// rendered positions are interpolated between the last two steps. This makes the jump
-// arc identical on 60/120/144Hz (apex stays the measured ~86.8px the levels are tuned
-// to, instead of drifting up to ~92px on high-refresh panels) AND keeps motion buttery
-// smooth on any monitor. Stepping at 1/60 reproduces the exact arc the game was tuned
-// at; the interpolation is what removes judder at other refresh rates.
-const FIXED_DT = 1 / 60; // seconds per physics step (matches the tuned 60fps arc)
-const FIXED_MS = 1000 / 60;
+// Physics runs on a FIXED 1/60s timestep (src/sim.js), decoupled from the display
+// refresh rate, and rendered positions are interpolated between the last two steps, so
+// the jump arc is identical on 60/120/144Hz and motion stays smooth on any monitor.
 const MAX_CATCHUP = 40; // ms; caps catch-up at ~2 steps/frame (anti-spiral + anti-tunnel)
 
-// Early-tap window: a jump pressed up to this long before touchdown still fires on
-// landing, so taps feel as tight as Geometry Dash instead of being silently dropped.
-const JUMP_BUFFER_MS = 110;
+// Retry flow: after a death the next attempt starts by itself (tap to skip the wait).
+const RESPAWN_MS = 900;
+const PRACTICE_RESPAWN_MS = 550;
+const RETRY_GUARD_MS = 220; // ignore taps this soon after death so the fatal tap can't skip
 
-const BLOCK = 40; // grid / block unit
-const SPIKE_W = 40;
-const SPIKE_H = 40;
-const LAND_EPS = 8; // tolerance separating a top-landing from a side hit
-
-// Vertical play: ride platforms (jump onto and run along) + ceiling hazards.
-// Tuned to the measured jump arc: apex ~87px above the takeoff surface at 60fps,
-// so the player's bottom reaches groundTop-87 from flat ground. PLAT_LOW clears
-// that with margin (reachable from the ground); PLAT_HIGH does not (needs a step).
-// CEIL_CLEAR leaves a ground lane that only a grounded (non-jumping) player fits.
-const PLAT_LOW = 72; // standalone platform top = groundTop - 72 (ground-reachable)
-const PLAT_HIGH = 108; // high platform top = groundTop - 108 (step-reachable only)
-const PLAT_T = 18; // platform slab thickness
-const CEIL_CLEAR = 70; // safe run-lane height beneath a ceiling section
-
-// "Logic to pass" set-pieces: a jump orb gives a mid-air second jump (the only
-// way across a wide spike pit); a jump pad super-launches you (the only way over
-// a tall wall). PAD_V is tuned so a pad launch clears a wall a normal jump cannot.
-const PAD_V = -1240; // jump-pad launch velocity (apex well above a normal jump)
-const ORB_R = 28; // jump-orb activation radius (generous)
+// Practice checkpoints: dropped automatically while you run, only where it is safe to
+// respawn (standing on the floor, nothing in the next CP_CLEAR_AHEAD px).
+const CP_SPACING = 1100; // px between checkpoints (~1.8s of running)
+const CP_CLEAR_AHEAD = 220;
 
 const COLOR_BG = 0x0b0b16;
 const COLOR_PLAYER = 0x2ee6ff;
-const COLOR_PLAYER_EDGE = 0x0a3d4a; // dark cube outline (defined GD-icon edge)
+const COLOR_PLAYER_EDGE = 0x0a3d4a; // dark cube outline (defined icon edge)
 const COLOR_PLAYER_INNER = 0xbff6ff; // lighter inner detail square
 const COLOR_GROUND = 0x12121c;
-const COLOR_GROUND_LINE = 0x2ee6ff;
 const COLOR_SPIKE = 0xff2e63;
 const COLOR_SPIKE_EDGE = 0xff6f9c; // lightened spike outline so teeth read as defined triangles
 const COLOR_BLOCK_FILL = 0x1a1a2e;
@@ -72,8 +59,16 @@ const COLOR_ORB = 0xffe14d;
 const COLOR_PAD = 0xff7ad9;
 const COLOR_INVERT = 0xb14dff; // gravity-invert portal (violet)
 const COLOR_RESTORE = 0x2b8cff; // gravity-restore portal (blue)
+const COLOR_CHECKPOINT = 0x39ff6a;
 const COLOR_BAR = 0x2ee6ff;
 const COLOR_BAR_BG = 0x191926;
+const COLOR_ICON = 0x9fb0d0;
+
+// Bottom-right HUD buttons, right to left. Hit-tested in the scene pointerdown so a tap
+// on them never doubles as a jump.
+const BTN_Y = BASE_H - 22;
+const BTN_W = 36;
+const BTN_H = 30;
 
 export class GameScene extends Phaser.Scene {
   constructor() {
@@ -81,44 +76,43 @@ export class GameScene extends Phaser.Scene {
   }
 
   init(data) {
-    this.levelIndex = data && typeof data.level === 'number' ? data.level : 0;
+    data = data || {};
+    this.levelIndex = typeof data.level === 'number' ? data.level : 0;
     this.cfg = LEVELS[this.levelIndex];
-    this.attempts = data && typeof data.attempts === 'number' ? data.attempts : 0;
+    this.attempts = typeof data.attempts === 'number' ? data.attempts : 0;
+    this.practice = !!data.practice;
+    this.checkpoint = data.checkpoint || null; // practice: { steps, distance, player }
+    this.autostart = !!data.autostart;
     this.gameState = 'ready';
-    this.distance = 0;
-    this.obstacles = [];
+    this.paused = false;
+    this.resumeGuard = false;
     this.pointerJustDown = false;
     this.pointerHeld = false;
-    this.wasGrounded = true;
-    this.grounded = true;
-    this.vy = 0;
-    this.py = 0; // logical player-center y (the GameObject y is the interpolated view)
-    this.prevPy = 0;
-    this.spin = 0; // logical rotation in degrees
-    this.prevSpin = 0;
-    this.acc = 0; // fixed-timestep accumulator (ms)
+    this.orbEdge = false; // a fresh press waiting for the next physics step
     this.jumpBufferUntil = 0;
-    this.prevBottom = 0;
-    this.prevTop = 0;
-    this.gravityDir = 1; // +1 normal (rest on ground), -1 inverted (rest on ceiling)
-    this.portal = null;
-    this.portalX = 0;
+    this.frameTime = 0;
+    this.deadAt = 0;
+    this.runInputs = 0;
+    this.world = null;
+    this.player = null;
+    this.views = new Map(); // obstacle id -> { o, px, gos: [{ go, dx }] }
+    this.portalView = null;
+    this.acc = 0;
+    this.prevPy = GROUND_TOP - HALF;
+    this.prevSpin = 0;
     this.prevPortalX = 0;
-    this.portalSpawned = false;
-    this.lastPatternW = 0;
+    this.prevDist = 0;
+    this.startDist = 0;
+    this.lastCpDist = 0;
+    this.cpMarker = null;
   }
 
   create() {
     const width = BASE_W;
     const height = BASE_H;
-    this.groundTop = height - GROUND_HEIGHT;
-    this.ceilingFloor = GROUND_HEIGHT; // inverted-gravity floor (mirror of groundTop)
-    this.py = this.groundTop - HALF;
-    this.prevPy = this.py;
-    this.prevBottom = this.groundTop;
-    this.prevTop = this.groundTop - PLAYER_SIZE;
     this.accent = this.cfg.accent || COLOR_BAR;
     this.textRes = getSS(); // rasterize HUD/banner text at backing density so it stays crisp
+    progress.setLast(this.levelIndex);
 
     // Adaptive supersample: render the 960x540 world across the current backing store.
     this.cameras.main.setZoom(getSS());
@@ -147,21 +141,22 @@ export class GameScene extends Phaser.Scene {
       fg.destroy();
     }
     this.farLayer = this.add
-      .tileSprite(0, 0, width, this.groundTop, farKey)
+      .tileSprite(0, 0, width, GROUND_TOP, farKey)
       .setOrigin(0, 0)
       .setAlpha(0.08)
       .setDepth(-20);
     this.farLayer.setTint(this.accent);
 
     this.grid = this.add
-      .tileSprite(0, 0, width, this.groundTop, gridKey)
+      .tileSprite(0, 0, width, GROUND_TOP, gridKey)
       .setOrigin(0, 0)
       .setAlpha(0.16)
       .setDepth(-10);
     this.grid.setTint(this.accent);
 
+    // "Attempt N" sits in the world at the start line and scrolls away as you run.
     this.attemptLabel = this.add
-      .text(width / 2, this.groundTop * 0.42, '', {
+      .text(width / 2, GROUND_TOP * 0.42, '', {
         fontFamily: 'Arial, sans-serif',
         fontSize: '22px',
         color: '#33405e',
@@ -170,17 +165,17 @@ export class GameScene extends Phaser.Scene {
       .setOrigin(0.5)
       .setDepth(-5);
 
-    this.ground = this.add
-      .rectangle(width / 2, this.groundTop + GROUND_HEIGHT / 2, width, GROUND_HEIGHT, COLOR_GROUND)
+    this.add
+      .rectangle(width / 2, GROUND_TOP + GROUND_HEIGHT / 2, width, GROUND_HEIGHT, COLOR_GROUND)
       .setDepth(-9);
     // Floor grid: the ground band scrolls with the world instead of sitting static.
     this.groundGrid = this.add
-      .tileSprite(0, this.groundTop, width, GROUND_HEIGHT, gridKey)
+      .tileSprite(0, GROUND_TOP, width, GROUND_HEIGHT, gridKey)
       .setOrigin(0, 0)
       .setAlpha(0.16)
       .setDepth(-8);
     this.groundGrid.setTint(this.accent);
-    this.groundLine = this.add.rectangle(width / 2, this.groundTop, width, 4, this.accent).setDepth(-7);
+    this.groundLine = this.add.rectangle(width / 2, GROUND_TOP, width, 4, this.accent).setDepth(-7);
     this.addGlow(this.groundLine, this.accent, 4);
 
     if (this.cfg.gravity) {
@@ -192,21 +187,21 @@ export class GameScene extends Phaser.Scene {
         .setAlpha(0.16)
         .setDepth(-8);
       this.ceilGrid.setTint(this.accent);
-      this.ceilLine = this.add.rectangle(width / 2, this.ceilingFloor, width, 4, this.accent).setDepth(-7);
+      this.ceilLine = this.add.rectangle(width / 2, CEILING_FLOOR, width, 4, this.accent).setDepth(-7);
       this.addGlow(this.ceilLine, this.accent, 4);
     }
 
-    // Player cube: a defined GD-style icon (cyan body, dark outline, lighter inner
-    // square) as a container so it can spin and squash as one crisp vector unit.
+    // Player cube: cyan body, dark outline, lighter inner square, as a container so it
+    // can spin and squash as one crisp vector unit.
     const body = this.add
       .rectangle(0, 0, PLAYER_SIZE, PLAYER_SIZE, COLOR_PLAYER)
       .setStrokeStyle(4, COLOR_PLAYER_EDGE, 1);
     const inner = this.add
       .rectangle(0, 0, PLAYER_SIZE * 0.42, PLAYER_SIZE * 0.42, COLOR_PLAYER_INNER, 0.95)
       .setStrokeStyle(2, COLOR_PLAYER_EDGE, 0.8);
-    this.player = this.add.container(PLAYER_X, this.py, [body, inner]);
-    this.player.setSize(PLAYER_SIZE, PLAYER_SIZE);
-    this.addGlow(this.player, COLOR_PLAYER, 6);
+    this.playerGo = this.add.container(PLAYER_X, GROUND_TOP - HALF, [body, inner]);
+    this.playerGo.setSize(PLAYER_SIZE, PLAYER_SIZE);
+    this.addGlow(this.playerGo, COLOR_PLAYER, 6);
 
     if (!this.textures.exists('spark')) {
       const sg = this.make.graphics({ x: 0, y: 0, add: false });
@@ -227,19 +222,36 @@ export class GameScene extends Phaser.Scene {
         blendMode: 'ADD',
       })
       .setDepth(-1);
-    this.trailEmitter.startFollow(this.player);
+    this.trailEmitter.startFollow(this.playerGo);
     this.trailEmitter.stop();
 
+    // HUD: progress bar with a tick at your best run, level name, live % and best %.
     this.add.rectangle(16, 10, width - 32, 6, COLOR_BAR_BG).setOrigin(0, 0).setDepth(5);
     this.progressBar = this.add.rectangle(16, 10, width - 32, 6, this.accent).setOrigin(0, 0).setDepth(5);
     this.progressBar.scaleX = 0;
+    const best = progress.best(this.levelIndex);
+    this.bestTick = this.add
+      .rectangle(16 + (width - 32) * (best / 100), 7, 3, 12, 0xffffff, 0.9)
+      .setOrigin(0.5, 0)
+      .setDepth(6)
+      .setVisible(!this.practice && best > 0 && best < 100);
     this.levelLabel = this.add
-      .text(16, 22, '', { fontFamily: 'Arial, sans-serif', fontSize: '18px', color: '#ffffff', resolution: this.textRes })
+      .text(16, 22, this.cfg.name + (this.practice ? '   Practice' : ''), {
+        fontFamily: 'Arial, sans-serif',
+        fontSize: '18px',
+        color: '#ffffff',
+        resolution: this.textRes,
+      })
       .setDepth(5);
     this.percentLabel = this.add
       .text(width - 16, 22, '0%', { fontFamily: 'Arial, sans-serif', fontSize: '18px', color: '#ffffff', resolution: this.textRes })
       .setOrigin(1, 0)
       .setDepth(5);
+    this.bestLabel = this.add
+      .text(width - 16, 44, '', { fontFamily: 'Arial, sans-serif', fontSize: '13px', color: '#9fb0d0', resolution: this.textRes })
+      .setOrigin(1, 0)
+      .setDepth(5);
+    this.refreshBestLabel();
 
     this.banner = this.add
       .text(width / 2, height / 2, '', {
@@ -252,12 +264,28 @@ export class GameScene extends Phaser.Scene {
       })
       .setOrigin(0.5)
       .setDepth(10);
+    this.bigBanner = this.add
+      .text(width / 2, height * 0.4, '', {
+        fontFamily: 'Arial, sans-serif',
+        fontSize: '64px',
+        fontStyle: 'bold',
+        color: '#ffffff',
+        align: 'center',
+        // Dark outline keeps the result legible over the bright sun behind it.
+        stroke: '#0b0b16',
+        strokeThickness: 10,
+        resolution: this.textRes,
+      })
+      .setOrigin(0.5)
+      .setDepth(10)
+      .setVisible(false);
 
     this.spaceKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
     this.upKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.UP);
     this.escKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.ESC);
     this.menuKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.M);
-    this.input.keyboard.addCapture('SPACE,UP,ESC,M');
+    this.pauseKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.P);
+    this.input.keyboard.addCapture('SPACE,UP,ESC,M,P');
     this.input.keyboard.on('keydown', () => audio.resume());
     this.input.on('pointerdown', (pointer) => {
       audio.resume();
@@ -273,91 +301,199 @@ export class GameScene extends Phaser.Scene {
         this.scale.toggleFullscreen();
         return;
       }
+      if (this.pauseHit && this.pauseHit.getBounds().contains(wp.x, wp.y)) {
+        if (this.paused) this.resumeGame();
+        else this.pauseGame();
+        return;
+      }
+      if (this.paused) {
+        this.resumeGame();
+        return;
+      }
       this.pointerJustDown = true;
       this.pointerHeld = true;
     });
     // Clear the hold on every release or focus loss instead of polling
-    // activePointer.isDown, which can stay stuck "down" when a click is released in the
-    // dead space outside the canvas or the window loses focus. Polling that stuck flag
-    // made a single click bounce forever. pointerupoutside covers the release-outside
-    // case; the game BLUR covers alt-tab with the button held.
+    // activePointer.isDown, which can stay stuck "down" when a click is released
+    // outside the canvas or the window loses focus (that made one click bounce forever).
     const releaseHold = () => {
       this.pointerHeld = false;
     };
     this.input.on('pointerup', releaseHold);
     this.input.on('pointerupoutside', releaseHold);
+    // Losing focus or hiding the tab mid-run pauses instead of letting you die blind.
     const onBlur = () => {
       this.pointerHeld = false;
       this.spaceKey.reset();
       this.upKey.reset();
+      this.pauseGame();
     };
     this.game.events.on(Phaser.Core.Events.BLUR, onBlur);
+    this.game.events.on(Phaser.Core.Events.HIDDEN, onBlur);
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.game.events.off(Phaser.Core.Events.BLUR, onBlur);
+      this.game.events.off(Phaser.Core.Events.HIDDEN, onBlur);
+      this.time.paused = false;
+      this.tweens.resumeAll();
     });
 
-    this.createMuteButton();
-    this.createFullscreenButton();
+    this.createButtons();
     this.updateHud();
-    this.showBanner(this.cfg.name + '\nPress Space or Tap to start\nEsc for menu');
     this.applyCameraFx();
+
+    if (this.autostart) {
+      this.startRun();
+    } else {
+      const mode = this.practice ? '\nPractice: checkpoints on, best % not saved' : '';
+      this.showBanner(this.cfg.name + mode + '\nPress Space or Tap to start\nEsc for menu');
+    }
   }
 
   update(time, delta) {
-    if (
-      Phaser.Input.Keyboard.JustDown(this.escKey) ||
-      Phaser.Input.Keyboard.JustDown(this.menuKey)
-    ) {
-      audio.stopMusic();
-      this.scene.start('MenuScene');
+    this.frameTime = time;
+    if (Phaser.Input.Keyboard.JustDown(this.escKey) || Phaser.Input.Keyboard.JustDown(this.menuKey)) {
+      this.toMenu();
       return;
     }
+    const pauseTap = Phaser.Input.Keyboard.JustDown(this.pauseKey);
     const justPressed =
       Phaser.Input.Keyboard.JustDown(this.spaceKey) ||
       Phaser.Input.Keyboard.JustDown(this.upKey) ||
       this.pointerJustDown;
     this.pointerJustDown = false;
-    if (justPressed) this.jumpBufferUntil = time + JUMP_BUFFER_MS;
+
+    if (this.paused) {
+      if (pauseTap || justPressed) this.resumeGame();
+      return;
+    }
+    if (pauseTap && this.gameState === 'running') {
+      this.pauseGame();
+      return;
+    }
+
     // pointerHeld is maintained by explicit pointer/blur events (see create) so a
     // released or focus-lost pointer can never read as a permanent hold.
-    const holding = this.pointerHeld || this.spaceKey.isDown || this.upKey.isDown;
+    let holding = this.pointerHeld || this.spaceKey.isDown || this.upKey.isDown;
+    let pressed = justPressed;
+    if (this.resumeGuard) {
+      // After unpausing, ignore the key/tap that resumed until it is let go.
+      if (!holding) this.resumeGuard = false;
+      holding = false;
+      pressed = false;
+    }
 
     this.pulseBackground();
 
     if (this.gameState === 'running') {
+      if (pressed) {
+        this.jumpBufferUntil = time + JUMP_BUFFER_MS;
+        this.orbEdge = true;
+      }
+      if (pressed || holding) this.runInputs++;
       // Fixed-timestep accumulator: step physics in constant 1/60 slices, then render
-      // the player/obstacles/portal interpolated between the last two steps.
+      // everything interpolated between the last two steps.
       this.acc += Math.min(delta, MAX_CATCHUP);
       while (this.acc >= FIXED_MS && this.gameState === 'running') {
         this.capturePrev();
-        this.stepPhysics(FIXED_DT);
+        this.stepOnce(time, holding);
         this.acc -= FIXED_MS;
       }
       const alpha = this.gameState === 'running' ? Math.min(this.acc / FIXED_MS, 1) : 1;
       this.present(alpha);
-
       if (this.gameState === 'running') {
-        // Input-driven actions run once per frame against the settled physics state, as
-        // before. Hold-to-jump rejumps on every landing; the buffer also lets a fresh
-        // tap that landed just before touchdown fire on landing.
-        this.tryPads();
-        this.tryOrbs(justPressed || holding);
-        if (holding || time <= this.jumpBufferUntil) {
-          if (this.tryJump()) this.jumpBufferUntil = 0;
-        }
         this.scrollDecor(Math.min(delta, MAX_CATCHUP));
         this.perfProbe();
       }
-    } else if (justPressed) {
-      this.handleMenuPress();
+    } else if (pressed) {
+      this.handleMenuPress(time);
     }
+  }
+
+  // One fixed physics step: world first (it never depends on the player), then the
+  // player against it, then render-side effects for whatever happened.
+  stepOnce(time, holding) {
+    const w = this.world;
+    w.step();
+    this.drainWorldEvents();
+    if (w.finished) {
+      this.completeLevel();
+      return;
+    }
+    const fx = [];
+    const jump = holding || time <= this.jumpBufferUntil;
+    const alive = stepPlayer(w, this.player, { jump, orb: holding || this.orbEdge }, fx);
+    this.orbEdge = false;
+    for (const e of fx) {
+      if (e === 'land') {
+        this.squashStretch(1.16, 0.86);
+        audio.land();
+      } else if (e === 'jump') {
+        this.jumpBufferUntil = 0;
+        this.squashStretch(0.86, 1.16);
+        audio.jump();
+      } else if (e === 'pad') {
+        this.burst(PLAYER_X, this.player.py, COLOR_PAD, 18, 300, 460);
+        audio.pad();
+      } else if (e && e.orb) {
+        this.burst(e.orb.x + e.orb.w / 2, e.orb.top + e.orb.w / 2, COLOR_ORB, 14, 200, 420);
+        audio.orb();
+      }
+    }
+    if (!alive) {
+      this.die();
+      return;
+    }
+    this.updateHud();
+    if (this.practice) this.maybeCheckpoint();
+  }
+
+  drainWorldEvents() {
+    const w = this.world;
+    for (const e of w.events) {
+      if (e.type === 'spawn') this.makeView(e.o);
+      else if (e.type === 'cull') this.destroyView(e.o);
+      else if (e.type === 'portal') this.spawnPortalView(w.portalX);
+      else if (e.type === 'flip') {
+        const pc = e.o.targetDir === -1 ? COLOR_INVERT : COLOR_RESTORE;
+        this.burst(PLAYER_X, this.player.py, pc, 26, 280, 560);
+        this.cameras.main.flash(140, (pc >> 16) & 255, (pc >> 8) & 255, pc & 255);
+        audio.flip();
+      }
+    }
+    w.events.length = 0;
+  }
+
+  // Practice: drop a checkpoint every CP_SPACING px, but only on the floor (or the
+  // ceiling floor when flipped) with a clear runway, so a respawn is never a trap.
+  maybeCheckpoint() {
+    const w = this.world;
+    const p = this.player;
+    if (w.distance - this.lastCpDist < CP_SPACING || !p.grounded) return;
+    const onFloor = w.gravityDir === 1 ? p.py + HALF === GROUND_TOP : p.py - HALF === CEILING_FLOOR;
+    if (!onFloor || w.portalSpawned) return;
+    for (const o of w.obstacles) {
+      if (o.x < PLAYER_X + CP_CLEAR_AHEAD && o.x + o.w > PLAYER_X - HALF - 10) return;
+    }
+    this.lastCpDist = w.distance;
+    this.checkpoint = { steps: w.steps, distance: w.distance, player: p.clone() };
+    this.placeCheckpointMarker(w.distance);
+    this.burst(PLAYER_X, p.py, COLOR_CHECKPOINT, 10, 140, 380);
+  }
+
+  placeCheckpointMarker(dist) {
+    if (!this.cpMarker) {
+      const y = this.world.gravityDir === 1 ? GROUND_TOP - 8 : CEILING_FLOOR + 8;
+      this.cpMarker = this.add.rectangle(PLAYER_X, y, 14, 14, COLOR_CHECKPOINT, 0.9).setDepth(1);
+      this.cpMarker.setAngle(45);
+      this.addGlow(this.cpMarker, COLOR_CHECKPOINT, 4);
+    }
+    this.cpMarker.y = this.world.gravityDir === 1 ? GROUND_TOP - 8 : CEILING_FLOOR + 8;
+    this.cpMarkerDist = dist;
   }
 
   // Adaptive resolution: average real in-game FPS over a window, then step the
   // supersample up (sharper) only while the device sustains a smooth rate, or down
-  // (safety) if it drops. Promotion stops once calibrated; demotion stays armed so a
-  // stored tier that turns out too heavy still self-corrects. Cheap: a counter + a
-  // periodic average, no per-frame allocation.
+  // (safety) if it drops. Promotion stops once calibrated; demotion stays armed.
   perfProbe() {
     const fps = this.game.loop.actualFps;
     if (!isFinite(fps) || fps <= 0) return;
@@ -379,206 +515,54 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  // Switch the live backing-store resolution. World coordinates are unchanged; only the
-  // canvas size, camera zoom, and text rasterization density move. One-time cost during
-  // calibration, then persisted.
+  // Switch the live backing-store resolution. World coordinates are unchanged.
   applySS(ss) {
     setSS(ss);
     this.scale.setGameSize(BASE_W * ss, BASE_H * ss);
     this.cameras.main.setZoom(ss);
     this.cameras.main.centerOn(BASE_W / 2, BASE_H / 2);
     this.textRes = ss;
-    for (const t of [this.attemptLabel, this.levelLabel, this.percentLabel, this.banner]) {
+    for (const t of [this.attemptLabel, this.levelLabel, this.percentLabel, this.bestLabel, this.banner, this.bigBanner]) {
       if (t) t.setResolution(ss);
     }
-    this._fpsFrames = 0; // re-measure cleanly at the new tier
+    this._fpsFrames = 0;
     this._fpsAccum = 0;
   }
 
   // Snapshot the interpolated quantities BEFORE a physics step so present() can render
-  // the smooth in-between position (curr lerped from prev by the leftover accumulator).
+  // the smooth in-between position.
   capturePrev() {
-    this.prevPy = this.py;
-    this.prevSpin = this.spin;
-    this.prevPortalX = this.portalX;
-    for (const o of this.obstacles) o.px = o.x;
+    this.prevPy = this.player.py;
+    this.prevSpin = this.player.spin;
+    this.prevPortalX = this.world.portalX;
+    this.prevDist = this.world.distance;
+    for (const v of this.views.values()) v.px = v.o.x;
   }
 
-  // One deterministic physics slice of h seconds. Advances the world, integrates the
-  // player, resolves hazards/support, and updates rotation/distance. All collision uses
-  // the logical positions (this.py, o.x) so it is identical to the original 60fps loop.
-  stepPhysics(h) {
-    const dx = SPEED * h;
-
-    // Scroll obstacles, trigger gravity portals, cull off-screen.
-    for (let i = this.obstacles.length - 1; i >= 0; i--) {
-      const o = this.obstacles[i];
-      o.x -= dx;
-      if (o.type === 'gravportal' && !o.triggered && o.x + o.w / 2 <= PLAYER_X) {
-        this.gravityDir = o.targetDir;
-        o.triggered = true;
-        const pc = o.targetDir === -1 ? COLOR_INVERT : COLOR_RESTORE;
-        this.burst(PLAYER_X, this.py, pc, 26, 280, 560);
-        this.cameras.main.flash(140, (pc >> 16) & 255, (pc >> 8) & 255, pc & 255);
-        audio.flip();
-      }
-      if (o.x + o.w < 0) {
-        for (const part of o.gos) part.go.destroy();
-        this.obstacles.splice(i, 1);
-      }
-    }
-
-    // Scroll the finish portal; reaching the player completes the level.
-    if (this.portal) {
-      this.portalX -= dx;
-      if (this.portalX <= PLAYER_X) {
-        this.completeLevel();
-        return;
-      }
-    }
-
-    // Manual kinematic player (gravity + jump arc under our control).
-    // gravityDir +1 = normal (fall down, rest on ground); -1 = inverted (rest on ceiling).
-    this.vy += GRAVITY * this.gravityDir * h;
-    this.py += this.vy * h;
-    if (this.gravityDir === 1) {
-      if (this.py < HALF) {
-        this.py = HALF;
-        this.vy = 0;
-      }
-    } else {
-      const maxY = BASE_H - HALF;
-      if (this.py > maxY) {
-        this.py = maxY;
-        this.vy = 0;
-      }
-    }
-    const bottom = this.py + HALF;
-    const top = this.py - HALF;
-
-    // Resolve hazards + figure out the surface under the player this frame.
-    const hurt = this.playerHurtBox();
-    const footL = PLAYER_X - (HALF - 2);
-    const footR = PLAYER_X + (HALF - 2);
-    let supportTop = this.groundTop; // normal floor (gravityDir +1)
-    let supportBottom = this.ceilingFloor; // inverted floor (gravityDir -1)
-
-    for (const o of this.obstacles) {
-      if (o.type === 'spike') {
-        if (Phaser.Geom.Intersects.RectangleToRectangle(hurt, this.spikeHitBox(o))) {
-          this.die();
-          return;
-        }
-      } else if (o.type === 'capped') {
-        const box = new Phaser.Geom.Rectangle(o.x + 3, o.top + 3, o.w - 6, o.h - 6);
-        if (Phaser.Geom.Intersects.RectangleToRectangle(hurt, box)) {
-          this.die();
-          return;
-        }
-      } else if (o.type === 'block') {
-        const overlapX = footR > o.x && footL < o.x + o.w;
-        if (overlapX) {
-          if (this.prevBottom <= o.top + LAND_EPS) {
-            supportTop = Math.min(supportTop, o.top); // landing on / riding the top
-          } else {
-            this.die(); // ran into the side
-            return;
-          }
-        }
-      } else if (o.type === 'platform') {
-        const overlapX = footR > o.x && footL < o.x + o.w;
-        if (overlapX) {
-          if (this.prevBottom <= o.top + LAND_EPS) {
-            supportTop = Math.min(supportTop, o.top); // land on / ride the platform
-          } else if (hurt.bottom > o.top && hurt.top < o.top + o.h) {
-            this.die(); // hit the side or underside
-            return;
-          }
-          // otherwise the player passes safely underneath
-        }
-      } else if (o.type === 'ceiling') {
-        const cr = new Phaser.Geom.Rectangle(o.x, 0, o.w, o.lethalBottom);
-        if (Phaser.Geom.Intersects.RectangleToRectangle(hurt, cr)) {
-          this.die();
-          return;
-        }
-      }
-    }
-
-    if (this.gravityDir === 1) {
-      if (bottom >= supportTop) {
-        this.py = supportTop - HALF;
-        this.vy = 0;
-        this.grounded = true;
-      } else {
-        this.grounded = false;
-      }
-    } else {
-      if (top <= supportBottom) {
-        this.py = supportBottom + HALF;
-        this.vy = 0;
-        this.grounded = true;
-      } else {
-        this.grounded = false;
-      }
-    }
-    this.prevBottom = this.py + HALF;
-    this.prevTop = this.py - HALF;
-
-    // Rotation: spin while airborne; snap to a clean quarter-turn on landing.
-    if (!this.grounded) {
-      this.spin += SPIN_RATE * this.gravityDir * h;
-    } else if (!this.wasGrounded) {
-      this.spin = Math.round(this.spin / 90) * 90;
-      this.squashStretch(1.16, 0.86); // squash on landing
-      audio.land();
-    }
-    this.wasGrounded = this.grounded;
-
-    this.distance += dx;
-    this.updateHud();
-    this.maybeSpawnPortal();
-  }
-
-  // Apply the interpolated view positions. alpha is the leftover-accumulator fraction
-  // between the last two physics steps, so the cube and obstacles glide smoothly at any
-  // refresh rate while collisions stay locked to the fixed step.
   present(alpha) {
-    this.player.y = this.prevPy + (this.py - this.prevPy) * alpha;
-    this.player.angle = this.prevSpin + (this.spin - this.prevSpin) * alpha;
-    for (const o of this.obstacles) {
-      const px = o.px == null ? o.x : o.px;
-      const x = px + (o.x - px) * alpha;
-      for (const part of o.gos) part.go.x = x + part.dx;
+    const p = this.player;
+    this.playerGo.y = this.prevPy + (p.py - this.prevPy) * alpha;
+    this.playerGo.angle = this.prevSpin + (p.spin - this.prevSpin) * alpha;
+    for (const v of this.views.values()) {
+      const x = v.px + (v.o.x - v.px) * alpha;
+      for (const part of v.gos) part.go.x = x + part.dx;
     }
-    if (this.portal) {
-      const px = this.prevPortalX == null ? this.portalX : this.prevPortalX;
-      this.portal.x = px + (this.portalX - px) * alpha;
+    if (this.portalView && this.world.portalX != null) {
+      const px = this.prevPortalX == null ? this.world.portalX : this.prevPortalX;
+      this.portalView.x = px + (this.world.portalX - px) * alpha;
     }
+    const dist = this.prevDist + (this.world.distance - this.prevDist) * alpha;
+    this.attemptLabel.x = BASE_W / 2 - (dist - this.startDist);
+    if (this.cpMarker) this.cpMarker.x = PLAYER_X - (dist - this.cpMarkerDist);
   }
 
-  // Scroll the decorative grids by wall-clock delta (they carry no collision, so this
-  // is smooth at any refresh without interpolation). Same SPEED as the world.
+  // Scroll the decorative grids by wall-clock delta (they carry no collision).
   scrollDecor(ms) {
     const dx = SPEED * (ms / 1000);
     this.grid.tilePositionX += dx;
     if (this.groundGrid) this.groundGrid.tilePositionX += dx;
     if (this.ceilGrid) this.ceilGrid.tilePositionX += dx;
     if (this.farLayer) this.farLayer.tilePositionX += dx * 0.35;
-  }
-
-  playerHurtBox() {
-    const h = HALF - 6; // forgiving 28x28 box, independent of the cube's spin
-    return new Phaser.Geom.Rectangle(PLAYER_X - h, this.py - h, h * 2, h * 2);
-  }
-
-  // Lethal zone is the lower-center of the spike, so clearing the apex is safe.
-  spikeHitBox(o) {
-    const hitW = Math.min(20, o.w * 0.5);
-    const hitH = o.h * 0.55;
-    const hx = o.x + (o.w - hitW) / 2;
-    if (o.inverted) return new Phaser.Geom.Rectangle(hx, this.ceilingFloor, hitW, hitH);
-    return new Phaser.Geom.Rectangle(hx, this.groundTop - hitH, hitW, hitH);
   }
 
   // Drive the on-beat flash from the real audio scheduler so it lands on the kick.
@@ -591,24 +575,12 @@ export class GameScene extends Phaser.Scene {
     if (this.ceilLine) this.ceilLine.fillAlpha = lineA;
   }
 
-  tryJump() {
-    if (this.grounded) {
-      this.vy = JUMP_V * this.gravityDir;
-      this.grounded = false;
-      this.squashStretch(0.86, 1.16); // stretch on takeoff
-      audio.jump();
-      return true;
-    }
-    return false;
-  }
-
-  // Subtle squash/stretch (visual only; never touches the hurt box). Snap to the
-  // target scale, then ease back to 1 with a little overshoot.
+  // Subtle squash/stretch (visual only; never touches the hurt box).
   squashStretch(sx, sy) {
     if (this.squashTween) this.squashTween.stop();
-    this.player.setScale(sx, sy);
+    this.playerGo.setScale(sx, sy);
     this.squashTween = this.tweens.add({
-      targets: this.player,
+      targets: this.playerGo,
       scaleX: 1,
       scaleY: 1,
       duration: 150,
@@ -616,351 +588,266 @@ export class GameScene extends Phaser.Scene {
     });
   }
 
-  handleMenuPress() {
+  handleMenuPress(time) {
     if (this.gameState === 'ready') {
       this.startRun();
     } else if (this.gameState === 'dead') {
-      this.scene.restart({ level: this.levelIndex, attempts: this.attempts });
+      if (time - this.deadAt >= RETRY_GUARD_MS) this.retry();
     } else if (this.gameState === 'complete') {
       this.scene.restart({ level: this.levelIndex + 1 });
+    } else if (this.gameState === 'practiceDone') {
+      this.scene.restart({ level: this.levelIndex, autostart: true });
     } else if (this.gameState === 'won') {
       this.scene.restart({ level: 0 });
     }
   }
 
+  retry() {
+    if (this.respawnTimer) this.respawnTimer.remove(false);
+    this.scene.restart({
+      level: this.levelIndex,
+      attempts: this.attempts,
+      autostart: true,
+      practice: this.practice,
+      checkpoint: this.practice ? this.checkpoint : null,
+    });
+  }
+
+  toMenu() {
+    audio.stopMusic();
+    const next = this.gameState === 'complete' ? this.levelIndex + 1 : this.levelIndex;
+    this.scene.start('MenuScene', { sel: next, practice: this.practice });
+  }
+
   startRun() {
     this.gameState = 'running';
-    this.distance = 0;
-    this.vy = 0;
-    this.py = this.groundTop - HALF;
-    this.prevPy = this.py;
-    this.spin = 0;
-    this.prevSpin = 0;
+    this.world = new World(this.levelIndex);
+    this.player = new Player();
+    this.world.events.length = 0;
+    if (this.checkpoint) this.fastForward(this.checkpoint);
+    this.prevPy = this.player.py;
+    this.prevSpin = this.player.spin;
+    this.prevPortalX = this.world.portalX;
+    this.prevDist = this.world.distance;
+    this.startDist = this.world.distance;
+    this.lastCpDist = this.world.distance;
     this.acc = 0;
     this.jumpBufferUntil = 0;
-    this.gravityDir = 1;
-    this.grounded = true;
-    this.wasGrounded = true;
     this.attempts += 1;
-    this.attemptLabel.setText('Attempt ' + this.attempts);
+    if (!this.practice) progress.addAttempt(this.levelIndex);
+    this.attemptLabel.setText((this.practice ? 'Practice attempt ' : 'Attempt ') + this.attempts);
+    this.playerGo.setVisible(true);
+    this.updateHud();
+    this.present(1);
     this.hideBanner();
     if (this.trailEmitter) this.trailEmitter.start();
     audio.startMusic();
-    this.scheduleNextSpawn();
   }
 
-  scheduleNextSpawn() {
-    const gap = Phaser.Math.Between(this.cfg.gapMin, this.cfg.gapMax);
-    const delay = ((this.lastPatternW + gap) / SPEED) * 1000;
-    this.spawnTimer = this.time.delayedCall(delay, () => {
-      if (this.gameState !== 'running' || this.portalSpawned) return;
-      this.lastPatternW = this.spawnPattern(Phaser.Utils.Array.GetRandom(this.cfg.patterns));
-      this.scheduleNextSpawn();
-    });
+  // Practice respawn: replay the (player-independent) world to the checkpoint step with
+  // no rendering, build views only for what is on screen, then restore the player.
+  fastForward(cp) {
+    const w = this.world;
+    while (w.steps < cp.steps) w.step();
+    w.events.length = 0;
+    for (const o of w.obstacles) this.makeView(o);
+    if (w.portalSpawned) this.spawnPortalView(w.portalX);
+    this.player = cp.player.clone();
+    this.playerGo.y = this.player.py;
+    this.playerGo.angle = this.player.spin;
+    this.placeCheckpointMarker(cp.distance);
+    this.grid.tilePositionX = w.distance;
+    if (this.groundGrid) this.groundGrid.tilePositionX = w.distance;
+    if (this.ceilGrid) this.ceilGrid.tilePositionX = w.distance;
+    if (this.farLayer) this.farLayer.tilePositionX = w.distance * 0.35;
   }
 
-  spawnPattern(key) {
-    const x = BASE_W + 20;
-    if (key === 'spike1') {
-      this.addSpike(x);
-      return SPIKE_W;
-    }
-    if (key === 'spike2') {
-      this.addSpike(x);
-      this.addSpike(x + SPIKE_W);
-      return SPIKE_W * 2;
-    }
-    if (key === 'spike3') {
-      this.addSpike(x);
-      this.addSpike(x + SPIKE_W);
-      this.addSpike(x + SPIKE_W * 2);
-      return SPIKE_W * 3;
-    }
-    if (key === 'block') {
-      const bw = Phaser.Math.Between(60, 140);
-      this.addBlock(x, bw, BLOCK);
-      return bw;
-    }
-    if (key === 'capped') {
-      this.addCapped(x, BLOCK, 14); // short, clearable from the ground
-      return BLOCK;
-    }
-    if (key === 'blockCapped') {
-      // Platform then a tall spiked block: only clearable by jumping off the block.
-      this.addBlock(x, 80, BLOCK);
-      this.addCapped(x + 160, 80, 24);
-      return 160 + BLOCK;
-    }
-    if (key === 'blockSpike') {
-      this.addBlock(x, 80, BLOCK);
-      this.addSpike(x + 80 + 120);
-      return 80 + 120 + SPIKE_W;
-    }
-    if (key === 'platform') {
-      // Low floating platform: jump on, ride at height, drop off (elevation change).
-      const bw = Phaser.Math.Between(150, 200);
-      this.addPlatform(x, bw, PLAT_LOW);
-      return bw;
-    }
-    if (key === 'highPlatform') {
-      // A ground step, then a high platform you can only reach by jumping off it.
-      this.addBlock(x, 80, BLOCK);
-      this.addPlatform(x + 160, 160, PLAT_HIGH);
-      return 320;
-    }
-    if (key === 'ceiling') {
-      // Downward spikes from the top: pass under by staying grounded (no jumping).
-      const cw = Phaser.Math.Between(240, 300);
-      this.addCeiling(x, cw);
-      return cw;
-    }
-    if (key === 'orbGap') {
-      // A spike pit too wide for one jump. Logic: jump, tap the orb mid-air for a
-      // second jump, clear the rest. No orb, no crossing.
-      const n = 9;
-      for (let i = 0; i < n; i++) this.addSpike(x + i * SPIKE_W);
-      this.addOrb(x + 170, this.groundTop - 95);
-      return n * SPIKE_W;
-    }
-    if (key === 'padWall') {
-      // A wall too tall to jump. Logic: stay grounded onto the pad, get launched
-      // over it. Bounce past the pad and you smack the wall.
-      this.addPad(x, 64);
-      this.addCapped(x + 200, 110, 20);
-      return 240;
-    }
-    if (key === 'flipHop') {
-      // Invert gravity, run on the ceiling, jump (downward) over one ceiling spike,
-      // then restore. Runways sized to the measured 258px gravity transit (280 = margin).
-      this.addGravityPortal(x + 40, -1);
-      this.addSpike(x + 320, SPIKE_H, true);
-      this.addGravityPortal(x + 620, 1);
-      return 900;
-    }
-    if (key === 'flipLane') {
-      // Invert gravity so the ceiling is the only safe lane past a near-full-height wall,
-      // then restore. Logic: stay grounded on the ceiling, do NOT bounce into the wall.
-      this.addGravityPortal(x + 40, -1);
-      for (let i = 0; i < 3; i++) this.addCapped(x + 320 + i * BLOCK, 316, 24); // 340 tall
-      this.addGravityPortal(x + 560, 1);
-      return 840;
-    }
-    this.addSpike(x);
-    return SPIKE_W;
-  }
+  // ---- obstacle views (render-only mirrors of the sim's obstacle data) ----------------
 
-  addSpike(x, h = SPIKE_H, inverted = false) {
-    const w = SPIKE_W;
-    let tri, top;
-    if (inverted) {
-      // Mounted on the ceiling floor, apex pointing down into the arena.
-      top = this.ceilingFloor;
-      tri = this.add.triangle(x, top, 0, 0, w, 0, w / 2, h, COLOR_SPIKE).setOrigin(0, 0);
-    } else {
-      top = this.groundTop - h;
-      tri = this.add.triangle(x, top, 0, h, w, h, w / 2, 0, COLOR_SPIKE).setOrigin(0, 0);
-    }
-    tri.setStrokeStyle(2, COLOR_SPIKE_EDGE, 1);
-    this.addGlow(tri, COLOR_SPIKE, 3);
-    this.obstacles.push({ type: 'spike', x, w, h, top, inverted, gos: [{ go: tri, dx: 0 }] });
-  }
-
-  addBlock(x, w, h) {
-    const top = this.groundTop - h;
-    const rect = this.add.rectangle(x, top, w, h, COLOR_BLOCK_FILL).setOrigin(0, 0);
-    rect.setStrokeStyle(2, COLOR_BLOCK_LINE, 1);
-    this.addGlow(rect, COLOR_BLOCK_LINE, 2);
-    this.obstacles.push({ type: 'block', x, w, h, top, gos: [{ go: rect, dx: 0 }] });
-  }
-
-  addCapped(x, blockH, spikeH) {
-    const w = BLOCK;
-    const totalH = blockH + spikeH;
-    const top = this.groundTop - totalH;
-    const rect = this.add.rectangle(x, this.groundTop - blockH, w, blockH, COLOR_BLOCK_FILL).setOrigin(0, 0);
-    rect.setStrokeStyle(2, COLOR_SPIKE, 1);
-    const s1 = this.add
-      .triangle(x, top, 0, spikeH, w / 2, spikeH, w / 4, 0, COLOR_SPIKE)
-      .setOrigin(0, 0);
-    const s2 = this.add
-      .triangle(x + w / 2, top, 0, spikeH, w / 2, spikeH, w / 4, 0, COLOR_SPIKE)
-      .setOrigin(0, 0);
-    s1.setStrokeStyle(2, COLOR_SPIKE_EDGE, 1);
-    s2.setStrokeStyle(2, COLOR_SPIKE_EDGE, 1);
-    this.addGlow(rect, COLOR_SPIKE, 2);
-    this.obstacles.push({
-      type: 'capped',
-      x,
-      w,
-      h: totalH,
-      top,
-      gos: [{ go: rect, dx: 0 }, { go: s1, dx: 0 }, { go: s2, dx: w / 2 }],
-    });
-  }
-
-  addPlatform(x, w, hAbove) {
-    const top = this.groundTop - hAbove;
-    const rect = this.add.rectangle(x, top, w, PLAT_T, COLOR_BLOCK_FILL).setOrigin(0, 0);
-    rect.setStrokeStyle(2, COLOR_BLOCK_LINE, 1);
-    this.addGlow(rect, COLOR_BLOCK_LINE, 2);
-    this.obstacles.push({ type: 'platform', x, w, h: PLAT_T, top, gos: [{ go: rect, dx: 0 }] });
-  }
-
-  addCeiling(x, w) {
-    const lethalBottom = this.groundTop - CEIL_CLEAR;
-    const teethH = 26;
-    const bodyH = lethalBottom - teethH;
-    const body = this.add.rectangle(x, 0, w, bodyH, COLOR_BLOCK_FILL).setOrigin(0, 0);
-    body.setStrokeStyle(2, COLOR_SPIKE, 0.9);
-    this.addGlow(body, COLOR_SPIKE, 2);
-    const gos = [{ go: body, dx: 0 }];
-    const n = Math.max(1, Math.round(w / 30));
-    const step = w / n;
-    for (let i = 0; i < n; i++) {
-      const tooth = this.add
-        .triangle(x + i * step, bodyH, 0, 0, step, 0, step / 2, teethH, COLOR_SPIKE)
+  makeView(o) {
+    const gos = [];
+    if (o.type === 'spike') {
+      const w = o.w;
+      const h = o.h;
+      const tri = o.inverted
+        ? this.add.triangle(o.x, o.top, 0, 0, w, 0, w / 2, h, COLOR_SPIKE).setOrigin(0, 0)
+        : this.add.triangle(o.x, o.top, 0, h, w, h, w / 2, 0, COLOR_SPIKE).setOrigin(0, 0);
+      tri.setStrokeStyle(2, COLOR_SPIKE_EDGE, 1);
+      this.addGlow(tri, COLOR_SPIKE, 3);
+      gos.push({ go: tri, dx: 0 });
+    } else if (o.type === 'block' || o.type === 'platform') {
+      const h = o.type === 'platform' ? PLAT_T : o.h;
+      const rect = this.add.rectangle(o.x, o.top, o.w, h, COLOR_BLOCK_FILL).setOrigin(0, 0);
+      rect.setStrokeStyle(2, COLOR_BLOCK_LINE, 1);
+      this.addGlow(rect, COLOR_BLOCK_LINE, 2);
+      gos.push({ go: rect, dx: 0 });
+    } else if (o.type === 'capped') {
+      const w = o.w;
+      const sh = o.spikeH;
+      const rect = this.add
+        .rectangle(o.x, GROUND_TOP - o.blockH, w, o.blockH, COLOR_BLOCK_FILL)
         .setOrigin(0, 0);
-      tooth.setStrokeStyle(2, COLOR_SPIKE_EDGE, 1);
-      gos.push({ go: tooth, dx: i * step });
-    }
-    this.obstacles.push({ type: 'ceiling', x, w, h: lethalBottom, top: 0, lethalBottom, gos });
-  }
-
-  addOrb(ox, oy) {
-    const c = this.add.circle(ox, oy, ORB_R, COLOR_ORB, 0.22);
-    c.setStrokeStyle(3, COLOR_ORB, 1);
-    this.addGlow(c, COLOR_ORB, 4);
-    this.obstacles.push({ type: 'orb', x: ox - ORB_R, w: ORB_R * 2, top: oy - ORB_R, used: false, gos: [{ go: c, dx: ORB_R }] });
-  }
-
-  addPad(x, w) {
-    const h = 12;
-    const top = this.groundTop - h;
-    const rect = this.add.rectangle(x, top, w, h, COLOR_PAD).setOrigin(0, 0);
-    this.addGlow(rect, COLOR_PAD, 5);
-    this.obstacles.push({ type: 'pad', x, w, top, h, used: false, gos: [{ go: rect, dx: 0 }] });
-  }
-
-  // Gravity portal: non-lethal gate that sets gravityDir when its center reaches the
-  // player (-1 = invert / run on the ceiling, +1 = restore normal). Idempotent.
-  addGravityPortal(x, dir) {
-    const color = dir === -1 ? COLOR_INVERT : COLOR_RESTORE;
-    const w = 26;
-    const top = this.ceilingFloor;
-    const h = this.groundTop - this.ceilingFloor;
-    const gate = this.add.rectangle(x, top + h / 2, w, h, color, 0.18);
-    gate.setStrokeStyle(3, color, 1);
-    this.addGlow(gate, color, 6);
-    this.obstacles.push({
-      type: 'gravportal',
-      x: x - w / 2,
-      w,
-      top,
-      targetDir: dir,
-      triggered: false,
-      gos: [{ go: gate, dx: w / 2 }],
-    });
-  }
-
-  // Jump orb: a jump input while overlapping gives one mid-air jump per pass.
-  tryOrbs(jumpInput) {
-    const hurt = this.playerHurtBox();
-    for (const o of this.obstacles) {
-      if (o.type !== 'orb') continue;
-      const box = new Phaser.Geom.Rectangle(o.x, o.top, o.w, o.w);
-      const over = Phaser.Geom.Intersects.RectangleToRectangle(hurt, box);
-      if (over && jumpInput && !o.used) {
-        this.vy = JUMP_V * this.gravityDir;
-        this.grounded = false;
-        o.used = true;
-        this.burst(o.x + o.w / 2, o.top + o.w / 2, COLOR_ORB, 14, 200, 420);
-        audio.orb();
-      } else if (!over) {
-        o.used = false;
+      rect.setStrokeStyle(2, COLOR_SPIKE, 1);
+      const s1 = this.add.triangle(o.x, o.top, 0, sh, w / 2, sh, w / 4, 0, COLOR_SPIKE).setOrigin(0, 0);
+      const s2 = this.add
+        .triangle(o.x + w / 2, o.top, 0, sh, w / 2, sh, w / 4, 0, COLOR_SPIKE)
+        .setOrigin(0, 0);
+      s1.setStrokeStyle(2, COLOR_SPIKE_EDGE, 1);
+      s2.setStrokeStyle(2, COLOR_SPIKE_EDGE, 1);
+      this.addGlow(rect, COLOR_SPIKE, 2);
+      gos.push({ go: rect, dx: 0 }, { go: s1, dx: 0 }, { go: s2, dx: w / 2 });
+    } else if (o.type === 'ceiling') {
+      const bodyH = o.lethalBottom - CEIL_TEETH;
+      const body = this.add.rectangle(o.x, 0, o.w, bodyH, COLOR_BLOCK_FILL).setOrigin(0, 0);
+      body.setStrokeStyle(2, COLOR_SPIKE, 0.9);
+      this.addGlow(body, COLOR_SPIKE, 2);
+      gos.push({ go: body, dx: 0 });
+      const n = Math.max(1, Math.round(o.w / 30));
+      const step = o.w / n;
+      for (let i = 0; i < n; i++) {
+        const tooth = this.add
+          .triangle(o.x + i * step, bodyH, 0, 0, step, 0, step / 2, CEIL_TEETH, COLOR_SPIKE)
+          .setOrigin(0, 0);
+        tooth.setStrokeStyle(2, COLOR_SPIKE_EDGE, 1);
+        gos.push({ go: tooth, dx: i * step });
       }
+    } else if (o.type === 'orb') {
+      const c = this.add.circle(o.x + ORB_R, o.cy, ORB_R, COLOR_ORB, 0.22);
+      c.setStrokeStyle(3, COLOR_ORB, 1);
+      this.addGlow(c, COLOR_ORB, 4);
+      gos.push({ go: c, dx: ORB_R });
+    } else if (o.type === 'pad') {
+      const rect = this.add.rectangle(o.x, o.top, o.w, o.h, COLOR_PAD).setOrigin(0, 0);
+      this.addGlow(rect, COLOR_PAD, 5);
+      gos.push({ go: rect, dx: 0 });
+    } else if (o.type === 'gravportal') {
+      const color = o.targetDir === -1 ? COLOR_INVERT : COLOR_RESTORE;
+      const gate = this.add.rectangle(o.x + o.w / 2, o.top + o.h / 2, o.w, o.h, color, 0.18);
+      gate.setStrokeStyle(3, color, 1);
+      this.addGlow(gate, color, 6);
+      gos.push({ go: gate, dx: o.w / 2 });
     }
+    this.views.set(o.id, { o, px: o.x, gos });
   }
 
-  // Jump pad: touching one while grounded super-launches you, no input needed.
-  tryPads() {
-    const footL = PLAYER_X - (HALF - 2);
-    const footR = PLAYER_X + (HALF - 2);
-    const onGround =
-      this.gravityDir === 1
-        ? this.py + HALF >= this.groundTop - 16
-        : this.py - HALF <= this.ceilingFloor + 16;
-    for (const o of this.obstacles) {
-      if (o.type !== 'pad') continue;
-      const overlapX = footR > o.x && footL < o.x + o.w;
-      if (overlapX && onGround && !o.used) {
-        this.vy = PAD_V * this.gravityDir;
-        this.grounded = false;
-        o.used = true;
-        this.burst(PLAYER_X, this.py, COLOR_PAD, 18, 300, 460);
-        audio.pad();
-      } else if (!overlapX) {
-        o.used = false;
-      }
-    }
+  destroyView(o) {
+    const v = this.views.get(o.id);
+    if (!v) return;
+    for (const part of v.gos) part.go.destroy();
+    this.views.delete(o.id);
   }
 
-  maybeSpawnPortal() {
-    if (this.portalSpawned) return;
-    const remaining = this.cfg.goal - this.distance;
-    if (remaining <= BASE_W - PLAYER_X) {
-      this.portalSpawned = true;
-      this.spawnPortal(PLAYER_X + remaining); // reaches PLAYER_X exactly at the goal
-      if (this.spawnTimer) this.spawnTimer.remove(false);
-    }
-  }
-
-  spawnPortal(x) {
-    const h = this.groundTop * 0.86;
-    const gate = this.add.rectangle(x, this.groundTop, 26, h, COLOR_PORTAL, 0.18).setOrigin(0.5, 1);
+  spawnPortalView(x) {
+    if (this.portalView) return;
+    const h = GROUND_TOP * 0.86;
+    const gate = this.add.rectangle(x, GROUND_TOP, 26, h, COLOR_PORTAL, 0.18).setOrigin(0.5, 1);
     gate.setStrokeStyle(3, COLOR_PORTAL, 1);
     this.addGlow(gate, COLOR_PORTAL, 6);
-    this.portal = gate;
-    this.portalX = x;
-    this.prevPortalX = x;
+    this.portalView = gate;
   }
+
+  // ---- run outcomes -------------------------------------------------------------------
 
   die() {
     this.gameState = 'dead';
-    this.vy = 0;
+    this.deadAt = this.frameTime;
     audio.die();
     audio.stopMusic();
     if (this.trailEmitter) this.trailEmitter.stop();
-    this.burst(PLAYER_X, this.py, COLOR_SPIKE, 40, 360, 720);
-    this.burst(PLAYER_X, this.py, COLOR_PLAYER, 20, 220, 720);
-    this.player.setVisible(false);
+    this.burst(PLAYER_X, this.player.py, COLOR_SPIKE, 40, 360, 720);
+    this.burst(PLAYER_X, this.player.py, COLOR_PLAYER, 20, 220, 720);
+    this.playerGo.setVisible(false);
     this.cameras.main.shake(320, 0.02);
     this.cameras.main.flash(160, 255, 46, 99);
-    this.showBanner('Game Over\n' + this.cfg.name + '\nPress Space or Tap to retry\nEsc for menu');
-  }
 
-  completeLevel() {
-    this.vy = 0;
-    audio.complete();
-    audio.stopMusic();
-    if (this.trailEmitter) this.trailEmitter.stop();
-    this.burst(PLAYER_X, this.py, this.accent, 54, 380, 900);
-    this.cameras.main.flash(200, 255, 255, 255);
-    if (this.levelIndex + 1 < LEVELS.length) {
-      this.gameState = 'complete';
-      this.showBanner(this.cfg.name + ' complete\nPress Space or Tap to continue\nEsc for menu');
+    const pct = Math.floor(this.world.progress() * 100);
+    let isBest = false;
+    if (!this.practice) {
+      isBest = progress.record(this.levelIndex, pct, false) && pct > 0;
+      this.refreshBestLabel();
+    }
+    this.showBig(pct + '%', isBest ? 'New best!' : '');
+
+    // A run with no input at all means nobody is playing: wait for a press instead of
+    // looping attempts forever.
+    if (this.runInputs > 0) {
+      this.respawnTimer = this.time.delayedCall(this.practice ? PRACTICE_RESPAWN_MS : RESPAWN_MS, () => this.retry());
     } else {
-      this.gameState = 'won';
-      this.progressBar.scaleX = 1;
-      this.percentLabel.setText('100%');
-      this.showBanner('AtlasDash complete\nYou cleared every level\nPress Space or Tap to play again\nEsc for menu');
+      this.showBanner('\n\n\nPress Space or Tap to retry\nEsc for menu');
     }
   }
 
+  completeLevel() {
+    audio.complete();
+    audio.stopMusic();
+    if (this.trailEmitter) this.trailEmitter.stop();
+    this.burst(PLAYER_X, this.player.py, this.accent, 54, 380, 900);
+    this.cameras.main.flash(200, 255, 255, 255);
+    this.progressBar.scaleX = 1;
+    this.percentLabel.setText('100%');
+    if (this.practice) {
+      this.gameState = 'practiceDone';
+      this.showBanner(this.cfg.name + ' practice clear\nSpace or Tap: play it for real\nEsc for menu');
+      return;
+    }
+    progress.record(this.levelIndex, 100, true);
+    this.refreshBestLabel();
+    const tries = 'Cleared on attempt ' + this.attempts;
+    if (this.levelIndex + 1 < LEVELS.length) {
+      this.gameState = 'complete';
+      this.showBanner(
+        this.cfg.name + ' complete\n' + tries + '\nSpace or Tap: ' + LEVELS[this.levelIndex + 1].name + '\nEsc for menu'
+      );
+    } else {
+      this.gameState = 'won';
+      this.showBanner('AtlasDash complete\nYou cleared every level\nSpace or Tap to play again\nEsc for menu');
+    }
+  }
+
+  pauseGame() {
+    if (this.gameState !== 'running' || this.paused) return;
+    this.paused = true;
+    this.time.paused = true;
+    this.tweens.pauseAll();
+    if (this.trailEmitter) this.trailEmitter.pause();
+    audio.pauseMusic();
+    this.showBanner('Paused\nTap, Space or P to resume\nEsc for menu');
+    this.drawPauseIcon();
+  }
+
+  resumeGame() {
+    if (!this.paused) return;
+    this.paused = false;
+    this.time.paused = false;
+    this.tweens.resumeAll();
+    if (this.trailEmitter) this.trailEmitter.resume();
+    audio.resumeMusic();
+    this.hideBanner();
+    this.drawPauseIcon();
+    this.acc = 0;
+    this.jumpBufferUntil = 0;
+    this.orbEdge = false;
+    this.pointerHeld = false;
+    this.resumeGuard = true;
+  }
+
   updateHud() {
-    this.levelLabel.setText(this.cfg.name);
-    const pct = Phaser.Math.Clamp(this.distance / this.cfg.goal, 0, 1);
+    const pct = this.world ? this.world.progress() : 0;
     this.progressBar.scaleX = pct;
     this.percentLabel.setText(Math.floor(pct * 100) + '%');
+  }
+
+  refreshBestLabel() {
+    if (this.practice) {
+      this.bestLabel.setText('Practice');
+      return;
+    }
+    const best = progress.best(this.levelIndex);
+    this.bestLabel.setText(progress.cleared(this.levelIndex) ? 'Cleared' : best > 0 ? 'Best ' + best + '%' : '');
+    if (this.bestTick) {
+      this.bestTick.x = 16 + (BASE_W - 32) * (best / 100);
+      this.bestTick.setVisible(best > 0 && best < 100);
+    }
   }
 
   addGlow(obj, color, strength) {
@@ -1049,27 +936,49 @@ export class GameScene extends Phaser.Scene {
 
   hideBanner() {
     this.banner.setVisible(false);
+    this.bigBanner.setVisible(false);
   }
 
-  // Clickable speaker toggle (bottom-right; top-right HUD is taken by the percent
-  // label). Click handling lives in the scene pointerdown so it never doubles as a
-  // jump. State persists on the audio singleton, so it survives scene changes.
-  createMuteButton() {
-    const x = BASE_W - 24;
-    const y = BASE_H - 22;
+  // Big centred result after a death: the % reached, plus an optional callout.
+  showBig(text, sub) {
+    this.bigBanner.setText(sub ? text + '\n' + sub : text).setVisible(true);
+    this.bigBanner.setFontSize(sub ? 52 : 64);
+    this.bigBanner.setColor(sub ? '#39ff6a' : '#ffffff');
+    this.bigBanner.setScale(0.7);
+    this.tweens.add({ targets: this.bigBanner, scale: 1, duration: 220, ease: 'Back.out' });
+  }
+
+  // ---- HUD buttons: mute, fullscreen, pause (bottom-right, right to left) -------------
+
+  createButtons() {
+    let x = BASE_W - 24;
+    this.muteX = x;
     this.muteG = this.add.graphics().setDepth(6);
-    this.muteHit = this.add.rectangle(x, y, 36, 30, 0x000000, 0.001).setDepth(6);
+    this.muteHit = this.add.rectangle(x, BTN_Y, BTN_W, BTN_H, 0x000000, 0.001).setDepth(6);
     this.drawMuteIcon();
+    x -= 40;
+    // Fullscreen only where the browser supports the Fullscreen API (iPhone Safari does
+    // not; those players use Add to Home Screen instead).
+    if (this.scale.fullscreen && this.scale.fullscreen.available) {
+      this.fsX = x;
+      this.fsG = this.add.graphics().setDepth(6);
+      this.fsHit = this.add.rectangle(x, BTN_Y, BTN_W, BTN_H, 0x000000, 0.001).setDepth(6);
+      this.drawFullscreenIcon();
+      x -= 40;
+    }
+    this.pauseX = x;
+    this.pauseG = this.add.graphics().setDepth(6);
+    this.pauseHit = this.add.rectangle(x, BTN_Y, BTN_W, BTN_H, 0x000000, 0.001).setDepth(6);
+    this.drawPauseIcon();
   }
 
   drawMuteIcon() {
     const g = this.muteG;
     if (!g) return;
-    const x = BASE_W - 24;
-    const y = BASE_H - 22;
+    const x = this.muteX;
+    const y = BTN_Y;
     g.clear();
-    const col = 0x9fb0d0;
-    g.fillStyle(col, 1);
+    g.fillStyle(COLOR_ICON, 1);
     g.fillRect(x - 10, y - 4, 5, 8);
     g.fillTriangle(x - 5, y - 8, x - 5, y + 8, x + 1, y);
     if (audio.muted) {
@@ -1079,7 +988,7 @@ export class GameScene extends Phaser.Scene {
       g.lineTo(x + 8, y + 9);
       g.strokePath();
     } else {
-      g.lineStyle(2, col, 1);
+      g.lineStyle(2, COLOR_ICON, 1);
       g.beginPath();
       g.arc(x + 3, y, 5, -0.6, 0.6);
       g.strokePath();
@@ -1089,26 +998,13 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  // Tap-to-fullscreen toggle, left of the mute button. Only shown where the
-  // browser supports the Fullscreen API (iPhone Safari does not; those players
-  // use Add to Home Screen instead). Hit-tested in the scene pointerdown above
-  // so a tap never doubles as a jump.
-  createFullscreenButton() {
-    if (!this.scale.fullscreen || !this.scale.fullscreen.available) return;
-    const x = BASE_W - 64;
-    const y = BASE_H - 22;
-    this.fsG = this.add.graphics().setDepth(6);
-    this.fsHit = this.add.rectangle(x, y, 36, 30, 0x000000, 0.001).setDepth(6);
-    this.drawFullscreenIcon();
-  }
-
   drawFullscreenIcon() {
     const g = this.fsG;
     if (!g) return;
-    const x = BASE_W - 64;
-    const y = BASE_H - 22;
+    const x = this.fsX;
+    const y = BTN_Y;
     g.clear();
-    g.lineStyle(2, 0x9fb0d0, 1);
+    g.lineStyle(2, COLOR_ICON, 1);
     const s = 8;
     const a = 5;
     for (const sx of [-1, 1]) {
@@ -1121,6 +1017,21 @@ export class GameScene extends Phaser.Scene {
         g.lineTo(cx, cy - sy * a);
         g.strokePath();
       }
+    }
+  }
+
+  drawPauseIcon() {
+    const g = this.pauseG;
+    if (!g) return;
+    const x = this.pauseX;
+    const y = BTN_Y;
+    g.clear();
+    g.fillStyle(COLOR_ICON, 1);
+    if (this.paused) {
+      g.fillTriangle(x - 6, y - 9, x - 6, y + 9, x + 9, y); // play
+    } else {
+      g.fillRect(x - 8, y - 9, 5, 18);
+      g.fillRect(x + 3, y - 9, 5, 18);
     }
   }
 }
