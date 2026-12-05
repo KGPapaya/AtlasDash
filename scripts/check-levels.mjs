@@ -10,7 +10,8 @@
 // such that a player who aims each tap at a moment, but may land it anywhere in the k
 // steps from that moment, can still always clear it. 1 step = 16.7ms. k = 1 means some
 // jump has to be frame-perfect. The 110ms early-tap buffer from GameScene is modelled:
-// a tap while airborne still jumps on landing if it lands within the buffer.
+// a tap while airborne still jumps on landing, or fires a jump orb on contact, if
+// that happens within the buffer.
 //
 // Run: node scripts/check-levels.mjs        (all levels)
 //      node scripts/check-levels.mjs 14 15  (just levels 14 and 15)
@@ -36,9 +37,10 @@ function advance(world, p, buf, tap) {
   const q = p.clone();
   const fx = [];
   const live = tap ? BUFFER_STEPS : buf; // a fresh tap (re)arms the buffer
-  if (!stepPlayer(world, q, { jump: live > 0, orb: tap }, fx)) return null;
-  const jumped = fx.includes('jump');
-  return { p: q, buf: jumped ? 0 : Math.max(0, live - 1) };
+  // One buffered tap is spent by whichever it triggers first: a jump or an orb.
+  if (!stepPlayer(world, q, { jump: live > 0, orb: live > 0 }, fx)) return null;
+  const used = fx.includes('jump') || fx.some((e) => e && e.orb);
+  return { p: q, buf: used ? 0 : Math.max(0, live - 1) };
 }
 
 export function analyse(levelIndex) {
@@ -97,9 +99,10 @@ export function analyse(levelIndex) {
   return { ok: true, tolerance: k, maxStates: Math.max(...layers.map((l) => l.size)) };
 }
 
-// Minimum tolerance per level: generous early, tighter late, never frame-perfect.
+// Minimum tolerance per level: generous early, a little tighter late, never close to
+// frame-perfect. Measured 2026-12-04: levels 1-10 sit at 7-10+, 11-20 at 6-7.
 export function floorFor(i) {
-  return i < 5 ? 6 : i < 10 ? 4 : 3;
+  return i < 10 ? 6 : 5;
 }
 
 const isMain =

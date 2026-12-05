@@ -284,6 +284,23 @@ class AudioEngine {
     notes.forEach((f, i) => this._tone({ type: 'triangle', f0: f, dur: 0.18, peak: 0.4, when: now + i * 0.09 }));
   }
 
+  // Practice checkpoint saved: a soft two-note blip.
+  checkpoint() {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    this._tone({ type: 'sine', f0: 880, dur: 0.08, peak: 0.25, when: now });
+    this._tone({ type: 'sine', f0: 1320, dur: 0.12, peak: 0.25, when: now + 0.07 });
+  }
+
+  // New best %: a quick rising arpeggio, started after the crash sound has hit.
+  newBest() {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime + 0.25;
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, i) =>
+      this._tone({ type: 'square', f0: f, dur: 0.1, peak: 0.22, when: now + i * 0.06, filterType: 'lowpass', filterF0: 3000 })
+    );
+  }
+
   uiMove() {
     this._tone({ type: 'square', f0: 660, dur: 0.05, peak: 0.25 });
   }

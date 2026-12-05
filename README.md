@@ -19,6 +19,14 @@ the level select screen.
   checkpoints as you run and respawns you at the last one. Practice runs do not
   change your best %.
 - Esc or M goes back to the level select screen.
+- A tap up to 110ms early still counts: it jumps on landing, or fires a jump orb
+  as you reach it.
+- The first spike, orb, pad and gravity gate you meet get a short label until
+  you have cleared a level that uses them.
+- On touch screens you can play with two thumbs (hold with one, tap with the
+  other).
+- If your device asks for reduced motion, the screen shake, flashes and beat
+  pulse are switched off.
 
 ## How to run locally
 

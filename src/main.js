@@ -26,6 +26,9 @@ const config = {
     antialias: true,
     powerPreference: 'high-performance',
   },
+  // Track up to 3 touches so two-thumb play (hold with one, tap with the other) works;
+  // Phaser tracks a single touch by default.
+  input: { activePointers: 3 },
   scene: [BootScene, MenuScene, GameScene],
 };
 
