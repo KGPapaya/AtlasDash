@@ -1,6 +1,7 @@
 /* global Phaser */
 import { LEVELS } from '../levels.js';
 import { audio } from '../audio.js';
+import { progress } from '../progress.js';
 import { BASE_W, BASE_H, getSS } from '../config.js';
 
 const COLOR_BG = 0x0b0b16;
@@ -19,11 +20,17 @@ export class MenuScene extends Phaser.Scene {
     super('MenuScene');
   }
 
+  init(data) {
+    data = data || {};
+    const sel = typeof data.sel === 'number' ? data.sel : progress.last();
+    this.selIndex = Math.max(0, Math.min(LEVELS.length - 1, sel));
+    this.practice = !!data.practice;
+  }
+
   create() {
     const width = BASE_W;
     const height = BASE_H;
     this.selecting = false;
-    this.selIndex = 0;
     this.cards = [];
     this.textRes = getSS(); // crisp text on the current backing store
 
@@ -70,14 +77,34 @@ export class MenuScene extends Phaser.Scene {
       .setOrigin(0.5);
     this.addGlow(title, COLOR_TITLE, 4);
 
+    // Mode switch: Normal saves your best %; Practice respawns you at checkpoints.
+    this.modeChips = ['Normal', 'Practice'].map((name, i) => {
+      const cx = width / 2 + (i === 0 ? -68 : 68);
+      const box = this.add.rectangle(cx, 116, 124, 30, COLOR_TITLE, 0.08).setStrokeStyle(2, COLOR_TITLE, 0.6);
+      const txt = this.add
+        .text(cx, 116, name, {
+          fontFamily: 'Arial, sans-serif',
+          fontSize: '16px',
+          color: '#9fb0d0',
+          resolution: this.textRes,
+        })
+        .setOrigin(0.5);
+      box.setInteractive({ useHandCursor: true });
+      box.on('pointerdown', () => {
+        audio.resume();
+        this.setPractice(i === 1);
+      });
+      return { box, txt };
+    });
+
     this.add
-      .text(width / 2, 116, 'Select a level', {
+      .text(width - 16, 14, 'Cleared ' + progress.clearedCount() + ' of ' + LEVELS.length, {
         fontFamily: 'Arial, sans-serif',
-        fontSize: '20px',
+        fontSize: '14px',
         color: '#9fb0d0',
         resolution: this.textRes,
       })
-      .setOrigin(0.5);
+      .setOrigin(1, 0);
 
     const totalW = COLS * CARD_W + (COLS - 1) * GAP_X;
     const leftX = (width - totalW) / 2;
@@ -111,6 +138,36 @@ export class MenuScene extends Phaser.Scene {
         })
         .setOrigin(0.5);
 
+      // Saved progress: a thin bar for your best %, and a tick once cleared.
+      const best = progress.best(i);
+      const cleared = progress.cleared(i);
+      const barW = CARD_W - 24;
+      const track = this.add.rectangle(cx - barW / 2, cy + CARD_H / 2 - 9, barW, 3, 0xffffff, 0.12).setOrigin(0, 0.5);
+      const bar = this.add
+        .rectangle(cx - barW / 2, cy + CARD_H / 2 - 9, Math.max(0, (barW * best) / 100), 3, accent, best > 0 ? 1 : 0)
+        .setOrigin(0, 0.5);
+      const pct = this.add
+        .text(cx + CARD_W / 2 - 8, cy - CARD_H / 2 + 6, cleared ? '' : best > 0 ? best + '%' : '', {
+          fontFamily: 'Arial, sans-serif',
+          fontSize: '11px',
+          color: '#9fb0d0',
+          resolution: this.textRes,
+        })
+        .setOrigin(1, 0);
+      const extras = [track, bar, pct];
+      if (cleared) {
+        const tick = this.add.graphics();
+        tick.lineStyle(3, accent, 1);
+        tick.beginPath();
+        tick.moveTo(-6, 0);
+        tick.lineTo(-2, 4);
+        tick.lineTo(6, -5);
+        tick.strokePath();
+        tick.setPosition(cx + CARD_W / 2 - 16, cy - CARD_H / 2 + 14);
+        extras.push(tick);
+      }
+      for (const go of extras) go.setData('off', { x: go.x - cx, y: go.y - cy });
+
       fill.setInteractive({ useHandCursor: true });
       fill.on('pointerover', () => {
         this.selIndex = i;
@@ -118,11 +175,11 @@ export class MenuScene extends Phaser.Scene {
       });
       fill.on('pointerdown', () => this.launch(i));
 
-      this.cards.push({ fill, label, num, accent });
+      this.cards.push({ fill, label, num, accent, extras, cx, cy });
     }
 
     this.add
-      .text(width / 2, 500, 'Click a level, or use the arrow keys and press Space. Number keys 1 to 9, 0 for 10.', {
+      .text(width / 2, 500, 'Click a level, or use the arrow keys and press Space. P switches to practice.', {
         fontFamily: 'Arial, sans-serif',
         fontSize: '15px',
         color: '#6b7a99',
@@ -130,10 +187,11 @@ export class MenuScene extends Phaser.Scene {
       })
       .setOrigin(0.5);
 
-    this.input.keyboard.addCapture('LEFT,RIGHT,UP,DOWN,SPACE,ENTER');
+    this.input.keyboard.addCapture('LEFT,RIGHT,UP,DOWN,SPACE,ENTER,P');
     this.input.keyboard.on('keydown', (e) => this.onKey(e));
 
     this.refreshCards();
+    this.refreshMode();
     this.createMuteButton();
     this.createFullscreenButton();
   }
@@ -147,6 +205,7 @@ export class MenuScene extends Phaser.Scene {
     else if (code === 'ArrowDown') this.move(0, 1);
     else if (code === 'ArrowUp') this.move(0, -1);
     else if (code === 'Space' || code === 'Enter' || code === 'NumpadEnter') this.launch(this.selIndex);
+    else if (code === 'KeyP') this.setPractice(!this.practice);
     else if (code.startsWith('Digit')) {
       const d = parseInt(code.slice(5), 10);
       const idx = d === 0 ? 9 : d - 1;
@@ -176,7 +235,29 @@ export class MenuScene extends Phaser.Scene {
       card.fill.setScale(sel ? 1.06 : 1);
       card.num.setScale(sel ? 1.06 : 1);
       card.label.setScale(sel ? 1.06 : 1);
+      // Keep the progress bar and tick pinned to the (scaled) card edges.
+      const k = sel ? 1.06 : 1;
+      for (const go of card.extras) {
+        const off = go.getData('off');
+        go.setPosition(card.cx + off.x * k, card.cy + off.y * k);
+      }
     }
+  }
+
+  setPractice(on) {
+    if (this.practice === on) return;
+    this.practice = on;
+    this.refreshMode();
+    audio.uiMove();
+  }
+
+  refreshMode() {
+    this.modeChips.forEach((chip, i) => {
+      const on = (i === 1) === this.practice;
+      chip.box.setFillStyle(COLOR_TITLE, on ? 0.25 : 0.04);
+      chip.box.setStrokeStyle(2, COLOR_TITLE, on ? 1 : 0.35);
+      chip.txt.setColor(on ? '#ffffff' : '#6b7a99');
+    });
   }
 
   launch(i) {
@@ -184,7 +265,7 @@ export class MenuScene extends Phaser.Scene {
     this.selecting = true;
     audio.resume();
     audio.uiSelect();
-    this.scene.start('GameScene', { level: i });
+    this.scene.start('GameScene', { level: i, practice: this.practice });
   }
 
   update(time) {

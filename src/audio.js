@@ -297,6 +297,7 @@ class AudioEngine {
     this.ensure();
     if (!this.ctx) return;
     this.wantMusic = true;
+    this._musicPaused = false;
     if (this.ctx.state === 'suspended') this.ctx.resume();
     // Restore the music bus (stopMusic ramps it to ~0 to avoid a tail on retry).
     const t = this.ctx.currentTime;
@@ -309,7 +310,39 @@ class AudioEngine {
     }
   }
 
+  // Pause keeps the loop position so resuming picks the groove back up mid-bar.
+  pauseMusic() {
+    if (!this.wantMusic) return;
+    this._musicPaused = true;
+    this.wantMusic = false;
+    if (this.schedulerId != null) {
+      clearInterval(this.schedulerId);
+      this.schedulerId = null;
+    }
+    if (this.ctx && this.musicGain) {
+      const t = this.ctx.currentTime;
+      this.musicGain.gain.cancelScheduledValues(t);
+      this.musicGain.gain.setValueAtTime(this.musicGain.gain.value, t);
+      this.musicGain.gain.linearRampToValueAtTime(0.0001, t + 0.05);
+    }
+  }
+
+  resumeMusic() {
+    if (!this._musicPaused || !this.ctx) return;
+    this._musicPaused = false;
+    this.wantMusic = true;
+    if (this.ctx.state === 'suspended') this.ctx.resume();
+    const t = this.ctx.currentTime;
+    this.musicGain.gain.cancelScheduledValues(t);
+    this.musicGain.gain.setValueAtTime(MUSIC_GAIN, t + 0.05);
+    if (this.schedulerId == null) {
+      this.nextNoteTime = t + 0.06;
+      this.schedulerId = setInterval(() => this._tick(), LOOKAHEAD_MS);
+    }
+  }
+
   stopMusic() {
+    this._musicPaused = false;
     this.wantMusic = false;
     if (this.schedulerId != null) {
       clearInterval(this.schedulerId);
