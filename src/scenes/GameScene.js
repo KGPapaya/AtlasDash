@@ -8,6 +8,7 @@ import {
   World,
   Player,
   stepPlayer,
+  makeRng,
   PLAYER_X,
   PLAYER_SIZE,
   HALF,
@@ -157,29 +158,6 @@ export class GameScene extends Phaser.Scene {
       g.destroy();
     }
 
-    // Far parallax layer: sparse dots drifting slower than the grid for depth.
-    const farKey = 'atlas-far-w';
-    if (!this.textures.exists(farKey)) {
-      const fg = this.make.graphics({ x: 0, y: 0, add: false });
-      fg.fillStyle(0xffffff, 1);
-      fg.fillRect(BLOCK - 2, BLOCK - 2, 2, 2);
-      fg.generateTexture(farKey, BLOCK * 2, BLOCK * 2);
-      fg.destroy();
-    }
-    this.farLayer = this.add
-      .tileSprite(0, 0, width, GROUND_TOP, farKey)
-      .setOrigin(0, 0)
-      .setAlpha(0.08)
-      .setDepth(-20);
-    this.farLayer.setTint(this.accent);
-
-    this.grid = this.add
-      .tileSprite(0, 0, width, GROUND_TOP, gridKey)
-      .setOrigin(0, 0)
-      .setAlpha(0.16)
-      .setDepth(-10);
-    this.grid.setTint(this.accent);
-
     // "Attempt N" sits in the world at the start line and scrolls away as you run.
     this.attemptLabel = this.add
       .text(width / 2, GROUND_TOP * 0.42, '', {
@@ -251,6 +229,21 @@ export class GameScene extends Phaser.Scene {
     this.trailEmitter.startFollow(this.playerGo);
     this.trailEmitter.stop();
 
+    // Landing dust: a small puff kicked back off the surface you land on. One emitter
+    // per surface direction (floor puffs go up-left, ceiling puffs down-left), reused.
+    const dust = (angle) => ({
+      lifespan: 300,
+      speed: { min: 60, max: 170 },
+      angle,
+      scale: { start: 0.45, end: 0 },
+      alpha: { start: 0.6, end: 0 },
+      tint: this.accent,
+      blendMode: 'ADD',
+      emitting: false,
+    });
+    this.dustFloor = this.add.particles(0, 0, 'spark', dust({ min: 195, max: 250 })).setDepth(-1);
+    this.dustCeil = this.add.particles(0, 0, 'spark', dust({ min: 110, max: 165 })).setDepth(-1);
+
     // HUD: progress bar with a tick at your best run, level name, live % and best %.
     this.add.rectangle(16, 10, width - 32, 6, COLOR_BAR_BG).setOrigin(0, 0).setDepth(5);
     this.progressBar = this.add.rectangle(16, 10, width - 32, 6, this.accent).setOrigin(0, 0).setDepth(5);
@@ -305,6 +298,8 @@ export class GameScene extends Phaser.Scene {
       .setOrigin(0.5)
       .setDepth(10)
       .setVisible(false);
+    // Dark panel behind banner text so it never sits straight on the sun or skyline.
+    this.bannerPanel = this.add.graphics().setDepth(9).setVisible(false);
 
     this.spaceKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
     this.upKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.UP);
@@ -370,6 +365,7 @@ export class GameScene extends Phaser.Scene {
 
     this.createButtons();
     this.updateHud();
+    this.setDecorX(0);
     this.applyCameraFx();
 
     if (this.autostart) {
@@ -456,6 +452,7 @@ export class GameScene extends Phaser.Scene {
     for (const e of fx) {
       if (e === 'land') {
         this.squashStretch(1.16, 0.86);
+        this.landDust();
         audio.land();
       } else if (e === 'jump') {
         this.jumpBufferUntil = 0;
@@ -468,9 +465,12 @@ export class GameScene extends Phaser.Scene {
         this.jumpBufferUntil = 0; // the tap is spent on the orb
         const ov = this.views.get(e.orb.id);
         if (ov) {
+          // Pop, then dim: a spent orb should stop looking like a target.
           const core = ov.gos[0].go;
           core.setScale(1.4);
-          this.tweens.add({ targets: core, scale: 1, duration: 200, ease: 'Quad.out' });
+          this.tweens.add({ targets: core, scale: 1, alpha: 0.35, duration: 200, ease: 'Quad.out' });
+          if (ov.ring) ov.ring.setVisible(false);
+          ov.ring = null;
         }
         this.burst(e.orb.x + e.orb.w / 2, e.orb.top + e.orb.w / 2, COLOR_ORB, 14, 200, 420);
         audio.orb();
@@ -493,7 +493,9 @@ export class GameScene extends Phaser.Scene {
       else if (e.type === 'flip') {
         const pc = e.o.targetDir === -1 ? COLOR_INVERT : COLOR_RESTORE;
         this.burst(PLAYER_X, this.player.py, pc, 26, 280, 560);
-        this.flashCam(140, pc);
+        // Tint the backdrop only: a full-screen flash here hid the next hazard at the
+        // exact moment the player has to read it.
+        this.tintPulse(pc);
         audio.flip();
       }
     }
@@ -596,13 +598,44 @@ export class GameScene extends Phaser.Scene {
     if (this.cpMarker) this.cpMarker.x = PLAYER_X - (dist - this.cpMarkerDist);
   }
 
-  // Scroll the decorative grids by wall-clock delta (they carry no collision).
+  // Scroll the decoration by wall-clock delta (it carries no collision).
   scrollDecor(ms) {
-    const dx = SPEED * (ms / 1000);
-    this.grid.tilePositionX += dx;
-    if (this.groundGrid) this.groundGrid.tilePositionX += dx;
-    if (this.ceilGrid) this.ceilGrid.tilePositionX += dx;
-    if (this.farLayer) this.farLayer.tilePositionX += dx * 0.35;
+    this.setDecorX(this.decorX + SPEED * (ms / 1000));
+  }
+
+  // Place every scrolling decorative layer for a scroll offset of `x` px. Each layer
+  // moves at its own fraction of the world speed: the further away, the slower.
+  setDecorX(x) {
+    this.decorX = x;
+    if (this.groundGrid) this.groundGrid.tilePositionX = x;
+    if (this.ceilGrid) this.ceilGrid.tilePositionX = x;
+    for (const l of this.parallax) l.go.tilePositionX = x * l.f;
+    this.drawFloorFan();
+  }
+
+  // Receding floor between the horizon and the play floor: fixed cross lines plus
+  // lines fanning out from the vanishing point that sweep sideways as you run.
+  drawFloorFan() {
+    const g = this.floorFan;
+    if (!g) return;
+    g.clear();
+    const top = this.horizon;
+    const H = GROUND_TOP - top;
+    const cx = BASE_W / 2;
+    const S = 96; // spacing where the lines meet the play floor
+    const off = (this.decorX * 0.55) % S;
+    g.lineStyle(1.5, this.accent, 0.26);
+    for (let k = -34; k <= 34; k++) {
+      const xb = cx + k * S - off;
+      const spread = Math.abs(xb - cx);
+      // Start where the line enters the screen, and never in the haze at the horizon.
+      const t0 = Math.max(0.06, spread > cx ? cx / spread : 0);
+      if (t0 >= 1) continue;
+      g.beginPath();
+      g.moveTo(cx + (xb - cx) * t0, top + H * t0);
+      g.lineTo(xb, GROUND_TOP);
+      g.strokePath();
+    }
   }
 
   // Drive the on-beat flash from the real audio scheduler so it lands on the kick.
@@ -619,6 +652,13 @@ export class GameScene extends Phaser.Scene {
     const lineA = 0.7 + 0.3 * flash;
     if (this.groundLine) this.groundLine.fillAlpha = lineA;
     if (this.ceilLine) this.ceilLine.fillAlpha = lineA;
+    if (this.portalCore) this.portalCore.fillAlpha = 0.5 + 0.45 * flash;
+    // Stars twinkle slowly, the two layers out of phase.
+    if (this.stars && !this.calm) {
+      const s = Math.sin(this.time.now * 0.0012);
+      this.stars[0].alpha = 0.6 + 0.3 * s;
+      this.stars[1].alpha = 0.6 - 0.3 * s;
+    }
   }
 
   // Subtle squash/stretch (visual only; never touches the hurt box).
@@ -702,10 +742,7 @@ export class GameScene extends Phaser.Scene {
     this.playerGo.y = this.player.py;
     this.playerGo.angle = this.player.spin;
     this.placeCheckpointMarker(cp.distance);
-    this.grid.tilePositionX = w.distance;
-    if (this.groundGrid) this.groundGrid.tilePositionX = w.distance;
-    if (this.ceilGrid) this.ceilGrid.tilePositionX = w.distance;
-    if (this.farLayer) this.farLayer.tilePositionX = w.distance * 0.35;
+    this.setDecorX(w.distance);
   }
 
   // ---- obstacle views (render-only mirrors of the sim's obstacle data) ----------------
@@ -796,10 +833,88 @@ export class GameScene extends Phaser.Scene {
   spawnPortalView(x) {
     if (this.portalView) return;
     const h = GROUND_TOP * 0.86;
-    const gate = this.add.rectangle(x, GROUND_TOP, 26, h, COLOR_PORTAL, 0.18).setOrigin(0.5, 1);
+    const gate = this.add.rectangle(0, 0, 26, h, COLOR_PORTAL, 0.18).setOrigin(0.5, 1);
     gate.setStrokeStyle(3, COLOR_PORTAL, 1);
-    this.addGlow(gate, COLOR_PORTAL, 6);
-    this.portalView = gate;
+    this.addGlow(gate, COLOR_PORTAL, 6); // on the gate only: a glow on the container lit it solid
+    // Thin bright core that throbs on the beat (pulseBackground).
+    const core = this.add.rectangle(0, -8, 2, h - 16, 0xd8ffe2, 0.75).setOrigin(0.5, 1);
+    const view = this.add.container(x, GROUND_TOP, [gate, core]);
+    this.portalView = view;
+    this.portalCore = core;
+    // Sparks rising off the gate. They are given the world's scroll speed so they travel
+    // with the portal instead of streaming off it.
+    this.portalFx = this.add
+      .particles(0, 0, 'spark', {
+        lifespan: 700,
+        speedX: { min: -SPEED - 50, max: -SPEED + 50 },
+        speedY: { min: -150, max: -40 },
+        scale: { start: 0.7, end: 0 },
+        alpha: { start: 1, end: 0 },
+        tint: 0xc8ffd6, // paler than the gate so the sparks read against it
+        blendMode: 'ADD',
+        frequency: 22,
+        emitZone: { type: 'random', source: new Phaser.Geom.Rectangle(-34, -h, 68, h) },
+      })
+      .setDepth(1);
+    this.portalFx.startFollow(view);
+  }
+
+  // Gravity flip feedback: a colour wash over the backdrop only (depth below every
+  // obstacle), so the hazards ahead stay fully visible.
+  tintPulse(color) {
+    if (this.calm) return;
+    const r = this.add.rectangle(0, 0, BASE_W, BASE_H, color, 0.3).setOrigin(0, 0).setDepth(-6);
+    this.tweens.add({ targets: r, alpha: 0, duration: 320, ease: 'Quad.out', onComplete: () => r.destroy() });
+  }
+
+  landDust() {
+    const inv = this.world.gravityDir === -1;
+    const em = inv ? this.dustCeil : this.dustFloor;
+    if (em) em.explode(6, PLAYER_X - 8, this.player.py + (inv ? -HALF : HALF));
+  }
+
+  // Crash: the cube breaks into four quarters that fly back and tumble under gravity,
+  // then settle on whichever surface is the floor and fade.
+  shatter() {
+    const go = this.playerGo;
+    const q = PLAYER_SIZE / 2;
+    const a0 = go.angle;
+    const rad = Phaser.Math.DegToRad(a0);
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const dir = this.world.gravityDir;
+    const T = 0.75; // seconds
+    for (const [ox, oy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+      const lx = (ox * q) / 2;
+      const ly = (oy * q) / 2;
+      const x0 = PLAYER_X + lx * cos - ly * sin;
+      const y0 = go.y + lx * sin + ly * cos;
+      const shard = this.add
+        .rectangle(x0, y0, q, q, COLOR_PLAYER)
+        .setStrokeStyle(3, COLOR_PLAYER_EDGE, 1)
+        .setAngle(a0)
+        .setDepth(2);
+      const vx = ox * Phaser.Math.Between(80, 200) - 140; // thrown back by the impact
+      const vy = (oy * Phaser.Math.Between(50, 150) - 300) * dir; // popped up, against gravity
+      const spin = Phaser.Math.Between(-600, 600);
+      const g = 1500 * dir;
+      this.tweens.addCounter({
+        from: 0,
+        to: 1,
+        duration: T * 1000,
+        onUpdate: (tw) => {
+          const k = tw.getValue();
+          const t = k * T;
+          let y = y0 + vy * t + 0.5 * g * t * t;
+          y = dir === 1 ? Math.min(y, GROUND_TOP - q / 2) : Math.max(y, CEILING_FLOOR + q / 2);
+          shard.x = x0 + vx * t;
+          shard.y = y;
+          shard.angle = a0 + spin * t;
+          shard.alpha = 1 - k * k;
+        },
+        onComplete: () => shard.destroy(),
+      });
+    }
   }
 
   // ---- run outcomes -------------------------------------------------------------------
@@ -810,8 +925,10 @@ export class GameScene extends Phaser.Scene {
     audio.die();
     audio.stopMusic();
     if (this.trailEmitter) this.trailEmitter.stop();
-    this.burst(PLAYER_X, this.player.py, COLOR_SPIKE, 40, 360, 720);
-    this.burst(PLAYER_X, this.player.py, COLOR_PLAYER, 20, 220, 720);
+    if (this.portalFx) this.portalFx.stop();
+    this.burst(PLAYER_X, this.player.py, COLOR_SPIKE, 32, 360, 720);
+    this.burst(PLAYER_X, this.player.py, COLOR_PLAYER, 14, 220, 720);
+    this.shatter();
     this.playerGo.setVisible(false);
     if (!this.calm) this.cameras.main.shake(320, 0.02);
     this.flashCam(160, 0xff2e63);
@@ -843,6 +960,7 @@ export class GameScene extends Phaser.Scene {
     audio.complete();
     audio.stopMusic();
     if (this.trailEmitter) this.trailEmitter.stop();
+    if (this.portalFx) this.portalFx.stop();
     this.burst(PLAYER_X, this.player.py, this.accent, 54, 380, 900);
     this.flashCam(200, 0xffffff);
     this.progressBar.scaleX = 1;
@@ -872,6 +990,7 @@ export class GameScene extends Phaser.Scene {
     this.time.paused = true;
     this.tweens.pauseAll();
     if (this.trailEmitter) this.trailEmitter.pause();
+    if (this.portalFx) this.portalFx.pause();
     audio.pauseMusic();
     this.showBanner('Paused\nTap, Space or P to resume\nEsc for menu');
     this.drawPauseIcon();
@@ -883,6 +1002,7 @@ export class GameScene extends Phaser.Scene {
     this.time.paused = false;
     this.tweens.resumeAll();
     if (this.trailEmitter) this.trailEmitter.resume();
+    if (this.portalFx) this.portalFx.resume();
     audio.resumeMusic();
     this.hideBanner();
     this.drawPauseIcon();
@@ -966,10 +1086,16 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  // Synthwave backdrop: gradient sky, outrun sun, skyline silhouette, breathing glow.
-  // All dim/desaturated and behind the play plane so hazards stay readable.
+  // Synthwave backdrop, back to front: gradient sky, twinkling stars, outrun sun, two
+  // skyline layers that drift at different speeds, a receding grid floor up to the
+  // horizon, and a beat-driven glow. All dim and behind the play plane so hazards stay
+  // readable. Every scrolling layer is a tileSprite or one redrawn Graphics, so the
+  // whole backdrop costs a handful of draw calls.
   buildBackdrop(width, height) {
     const horizon = Math.round(height * 0.46);
+    this.horizon = horizon;
+    this.decorX = 0;
+    this.parallax = [];
     const sky = this.add.graphics().setDepth(-30);
     const mid = mix(0x150b2e, this.accent, 0.12);
     sky.fillGradientStyle(COLOR_BG, COLOR_BG, mid, mid, 1);
@@ -977,22 +1103,108 @@ export class GameScene extends Phaser.Scene {
     sky.fillGradientStyle(mid, mid, 0x09060f, 0x09060f, 1);
     sky.fillRect(0, horizon, width, height - horizon);
 
+    this.makeBackdropTextures(horizon);
+    this.stars = ['atlas-stars-a', 'atlas-stars-b'].map((key) => {
+      const s = this.add.tileSprite(0, 0, width, horizon, key).setOrigin(0, 0).setDepth(-29);
+      s.setAlpha(0.6);
+      this.parallax.push({ go: s, f: 0.01 });
+      return s;
+    });
+
     this.buildSun(width / 2, Math.round(height * 0.3), 66);
 
-    const sl = this.add.graphics().setDepth(-26);
-    sl.fillStyle(mix(0x0d0a1a, this.accent, 0.06), 1);
-    let x = -10;
-    while (x < width + 10) {
-      const w = 18 + ((x * 37) % 46);
-      const h = 8 + ((x * 13) % 30);
-      sl.fillRect(x, horizon - h, w + 1, h);
-      x += w;
+    const far = this.add.tileSprite(0, horizon, width, 70, 'atlas-sky-far').setOrigin(0, 1).setDepth(-27.5);
+    far.setTint(mix(0x120d24, this.accent, 0.16));
+    this.parallax.push({ go: far, f: 0.03 });
+    const near = this.add.tileSprite(0, horizon, width, 100, 'atlas-sky-near').setOrigin(0, 1).setDepth(-27);
+    near.setTint(mix(0x07050f, this.accent, 0.05));
+    this.parallax.push({ go: near, f: 0.08 });
+    const lit = this.add.tileSprite(0, horizon, width, 100, 'atlas-sky-lit').setOrigin(0, 1).setDepth(-26.9);
+    lit.setTint(mix(this.accent, 0xffffff, 0.35));
+    lit.setAlpha(0.5);
+    this.parallax.push({ go: lit, f: 0.08 });
+
+    // Receding floor: fixed cross lines (drawn once) bunching toward the horizon, then
+    // the sweeping fan lines (redrawn as you run), then a haze that hides the seam.
+    const rows = this.add.graphics().setDepth(-26.5);
+    const H = GROUND_TOP - horizon;
+    for (let i = 1; i <= 16; i++) {
+      const d = 1 + i * 0.45;
+      rows.lineStyle(1.5, this.accent, 0.3 / Math.sqrt(d));
+      const y = horizon + H / d;
+      rows.beginPath();
+      rows.moveTo(0, y);
+      rows.lineTo(width, y);
+      rows.strokePath();
     }
+    this.floorFan = this.add.graphics().setDepth(-26.4);
+    const haze = this.add.graphics().setDepth(-26.3);
+    haze.fillGradientStyle(mid, mid, mid, mid, 0.95, 0.95, 0, 0);
+    haze.fillRect(0, horizon, width, 46);
+    this.add.rectangle(width / 2, horizon, width, 2, this.accent, 0.45).setDepth(-26.2);
 
     this.pulseOverlay = this.add
       .rectangle(0, 0, width, height, this.accent, 0)
       .setOrigin(0, 0)
       .setDepth(-25);
+  }
+
+  // White textures for the stars and skylines, made once per page and tinted per level.
+  // Seeded so the skyline is the same every visit. 960 wide = one screen, so the repeat
+  // never shows inside a single view.
+  makeBackdropTextures(horizon) {
+    if (this.textures.exists('atlas-sky-lit')) return;
+    const W = BASE_W;
+    const rand = makeRng(0x5eed1e5);
+    const g = this.make.graphics({ x: 0, y: 0, add: false });
+    for (const key of ['atlas-stars-a', 'atlas-stars-b']) {
+      g.clear();
+      for (let i = 0; i < 40; i++) {
+        const x = rand() * W;
+        const y = rand() * (horizon - 30);
+        const big = rand() < 0.2;
+        g.fillStyle(0xffffff, big ? 0.9 : 0.35 + rand() * 0.4);
+        g.fillRect(Math.round(x), Math.round(y), big ? 2 : 1, big ? 2 : 1);
+      }
+      g.generateTexture(key, W, horizon);
+    }
+    // Far skyline: lower, wider blocks.
+    g.clear();
+    g.fillStyle(0xffffff, 1);
+    for (let x = 0; x < W; ) {
+      const w = 26 + Math.floor(rand() * 44);
+      const h = 18 + Math.floor(rand() * 46);
+      g.fillRect(x, 70 - h, Math.min(w, W - x) + 1, h);
+      x += w;
+    }
+    g.generateTexture('atlas-sky-far', W, 70);
+    // Near skyline (silhouette) and its lit windows, laid out from the same buildings.
+    const buildings = [];
+    for (let x = 0; x < W; ) {
+      const w = 30 + Math.floor(rand() * 50);
+      const h = rand() < 0.15 ? 8 + Math.floor(rand() * 14) : 34 + Math.floor(rand() * 62);
+      buildings.push({ x, w: Math.min(w, W - x), h });
+      x += w + (rand() < 0.3 ? 6 + Math.floor(rand() * 18) : 0);
+    }
+    g.clear();
+    g.fillStyle(0xffffff, 1);
+    for (const b of buildings) {
+      g.fillRect(b.x, 100 - b.h, b.w, b.h);
+      if (b.h > 60 && rand() < 0.4) g.fillRect(b.x + b.w / 2 - 1, 100 - b.h - 10, 2, 10); // antenna
+    }
+    g.generateTexture('atlas-sky-near', W, 100);
+    g.clear();
+    g.fillStyle(0xffffff, 1);
+    for (const b of buildings) {
+      if (b.h < 30) continue;
+      for (let y = 100 - b.h + 8; y < 96; y += 7) {
+        for (let x = b.x + 5; x < b.x + b.w - 5; x += 6) {
+          if (rand() < 0.16) g.fillRect(x, y, 2, 3);
+        }
+      }
+    }
+    g.generateTexture('atlas-sky-lit', W, 100);
+    g.destroy();
   }
 
   buildSun(cx, cy, r) {
@@ -1040,11 +1252,39 @@ export class GameScene extends Phaser.Scene {
 
   showBanner(text) {
     this.banner.setText(text).setVisible(true);
+    this.layoutBannerPanel();
   }
 
   hideBanner() {
     this.banner.setVisible(false);
     this.bigBanner.setVisible(false);
+    this.layoutBannerPanel();
+  }
+
+  // Size the dark panel to cover whichever banner texts are showing.
+  layoutBannerPanel() {
+    const g = this.bannerPanel;
+    if (!g) return;
+    g.clear();
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const t of [this.banner, this.bigBanner]) {
+      if (!t.visible || !t.text.trim()) continue;
+      x0 = Math.min(x0, t.x - t.width / 2);
+      x1 = Math.max(x1, t.x + t.width / 2);
+      y0 = Math.min(y0, t.y - t.height / 2);
+      y1 = Math.max(y1, t.y + t.height / 2);
+    }
+    if (x0 === Infinity) {
+      g.setVisible(false);
+      return;
+    }
+    const px = 34;
+    const py = 18;
+    g.fillStyle(0x07060d, 0.62);
+    g.fillRoundedRect(x0 - px, y0 - py, x1 - x0 + px * 2, y1 - y0 + py * 2, 16);
+    g.lineStyle(1.5, this.accent, 0.35);
+    g.strokeRoundedRect(x0 - px, y0 - py, x1 - x0 + px * 2, y1 - y0 + py * 2, 16);
+    g.setVisible(true);
   }
 
   // Big centred result after a death: the % reached, plus an optional callout.
@@ -1054,6 +1294,7 @@ export class GameScene extends Phaser.Scene {
     this.bigBanner.setColor(sub ? '#39ff6a' : '#ffffff');
     this.bigBanner.setScale(0.7);
     this.tweens.add({ targets: this.bigBanner, scale: 1, duration: 220, ease: 'Back.out' });
+    this.layoutBannerPanel();
   }
 
   // ---- HUD buttons: mute, fullscreen, pause (bottom-right, right to left) -------------
