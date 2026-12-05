@@ -33,6 +33,11 @@ export class MenuScene extends Phaser.Scene {
     this.selecting = false;
     this.cards = [];
     this.textRes = getSS(); // crisp text on the current backing store
+    try {
+      this.calm = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) {
+      this.calm = false;
+    }
 
     // Render the 960x540 world across the current (adaptively calibrated) backing store.
     this.cameras.main.setZoom(getSS());
@@ -270,7 +275,7 @@ export class MenuScene extends Phaser.Scene {
 
   update(time) {
     const p = 0.5 + 0.5 * Math.sin((time / 1000) * Math.PI * 2 * (130 / 60));
-    if (this.pulseOverlay) this.pulseOverlay.alpha = 0.05 * p;
+    if (this.pulseOverlay && !this.calm) this.pulseOverlay.alpha = 0.05 * p; // off under reduced motion
     this.grid.tilePositionX += 0.6;
   }
 
@@ -297,11 +302,11 @@ export class MenuScene extends Phaser.Scene {
   // Clickable speaker toggle (bottom-right). Mute state lives on the audio
   // singleton, so it persists between the menu and the game.
   createMuteButton() {
-    const x = BASE_W - 24;
-    const y = BASE_H - 22;
+    const x = BASE_W - 30;
+    const y = BASE_H - 26;
     this.muteG = this.add.graphics().setDepth(6);
     this.muteHit = this.add
-      .rectangle(x, y, 36, 30, 0x000000, 0.001)
+      .rectangle(x, y, 56, 52, 0x000000, 0.001) // ~44px touch target on a phone
       .setDepth(6)
       .setInteractive({ useHandCursor: true });
     this.muteHit.on('pointerdown', () => {
@@ -315,8 +320,8 @@ export class MenuScene extends Phaser.Scene {
   drawMuteIcon() {
     const g = this.muteG;
     if (!g) return;
-    const x = BASE_W - 24;
-    const y = BASE_H - 22;
+    const x = BASE_W - 30;
+    const y = BASE_H - 26;
     g.clear();
     const col = 0x9fb0d0;
     g.fillStyle(col, 1);
@@ -344,11 +349,11 @@ export class MenuScene extends Phaser.Scene {
   // Home Screen). Fullscreen entered here persists into the game scene.
   createFullscreenButton() {
     if (!this.scale.fullscreen || !this.scale.fullscreen.available) return;
-    const x = BASE_W - 64;
-    const y = BASE_H - 22;
+    const x = BASE_W - 88;
+    const y = BASE_H - 26;
     this.fsG = this.add.graphics().setDepth(6);
     this.fsHit = this.add
-      .rectangle(x, y, 36, 30, 0x000000, 0.001)
+      .rectangle(x, y, 56, 52, 0x000000, 0.001) // ~44px touch target on a phone
       .setDepth(6)
       .setInteractive({ useHandCursor: true });
     this.fsHit.on('pointerdown', () => {
@@ -361,8 +366,8 @@ export class MenuScene extends Phaser.Scene {
   drawFullscreenIcon() {
     const g = this.fsG;
     if (!g) return;
-    const x = BASE_W - 64;
-    const y = BASE_H - 22;
+    const x = BASE_W - 88;
+    const y = BASE_H - 26;
     g.clear();
     g.lineStyle(2, 0x9fb0d0, 1);
     const s = 8;

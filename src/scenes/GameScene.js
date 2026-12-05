@@ -64,11 +64,34 @@ const COLOR_BAR = 0x2ee6ff;
 const COLOR_BAR_BG = 0x191926;
 const COLOR_ICON = 0x9fb0d0;
 
+// One-time hints, shown above the first one of each in a run until you have cleared a
+// level that uses it (spike: level 1 only, first few attempts).
+const HINTS = {
+  spike: 'Tap or press Space to jump',
+  orb: 'Tap inside the ring to jump again',
+  pad: 'Stay on the floor. The pad launches you',
+  flip: 'Gates flip gravity. Tap still jumps',
+};
+const HINT_PATTERNS = { orb: ['orbGap'], pad: ['padWall'], flip: ['flipHop', 'flipLane'] };
+const HINT_MAX_ATTEMPTS = 5; // stop nagging after this many saved attempts on a level
+
+function prefersReducedMotion() {
+  try {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  } catch (e) {
+    return false;
+  }
+}
+
 // Bottom-right HUD buttons, right to left. Hit-tested in the scene pointerdown so a tap
 // on them never doubles as a jump.
-const BTN_Y = BASE_H - 22;
-const BTN_W = 36;
-const BTN_H = 30;
+// Hit areas are 56x52 world units: about 40x38 CSS px on a small landscape phone
+// (the canvas is scaled to ~0.72 there), close to the 44px touch-target guideline,
+// and they sit on the ground band so they never cover the play area.
+const BTN_Y = BASE_H - 26;
+const BTN_W = 56;
+const BTN_H = 52;
+const BTN_STEP = 58; // centre-to-centre spacing, right to left
 
 export class GameScene extends Phaser.Scene {
   constructor() {
@@ -88,7 +111,7 @@ export class GameScene extends Phaser.Scene {
     this.resumeGuard = false;
     this.pointerJustDown = false;
     this.pointerHeld = false;
-    this.orbEdge = false; // a fresh press waiting for the next physics step
+    this.heldPointers = new Set(); // ids of fingers/mouse buttons currently down
     this.jumpBufferUntil = 0;
     this.frameTime = 0;
     this.deadAt = 0;
@@ -105,6 +128,7 @@ export class GameScene extends Phaser.Scene {
     this.startDist = 0;
     this.lastCpDist = 0;
     this.cpMarker = null;
+    this.hinted = new Set();
   }
 
   create() {
@@ -112,6 +136,8 @@ export class GameScene extends Phaser.Scene {
     const height = BASE_H;
     this.accent = this.cfg.accent || COLOR_BAR;
     this.textRes = getSS(); // rasterize HUD/banner text at backing density so it stays crisp
+    // Reduced motion: no screen shake, no full-screen flashes or beat pulsing.
+    this.calm = prefersReducedMotion();
     progress.setLast(this.levelIndex);
 
     // Adaptive supersample: render the 960x540 world across the current backing store.
@@ -311,18 +337,23 @@ export class GameScene extends Phaser.Scene {
         return;
       }
       this.pointerJustDown = true;
+      this.heldPointers.add(pointer.id);
       this.pointerHeld = true;
     });
-    // Clear the hold on every release or focus loss instead of polling
-    // activePointer.isDown, which can stay stuck "down" when a click is released
-    // outside the canvas or the window loses focus (that made one click bounce forever).
-    const releaseHold = () => {
-      this.pointerHeld = false;
+    // Track every finger separately (main.js enables 3 touch pointers), so a player
+    // who holds with one thumb and taps with the other keeps a correct hold. Clear a
+    // finger on its own release or focus loss instead of polling activePointer.isDown,
+    // which can stay stuck "down" when a click is released outside the canvas (that
+    // made one click bounce forever).
+    const releaseHold = (pointer) => {
+      this.heldPointers.delete(pointer.id);
+      this.pointerHeld = this.heldPointers.size > 0;
     };
     this.input.on('pointerup', releaseHold);
     this.input.on('pointerupoutside', releaseHold);
     // Losing focus or hiding the tab mid-run pauses instead of letting you die blind.
     const onBlur = () => {
+      this.heldPointers.clear();
       this.pointerHeld = false;
       this.spaceKey.reset();
       this.upKey.reset();
@@ -387,7 +418,6 @@ export class GameScene extends Phaser.Scene {
     if (this.gameState === 'running') {
       if (pressed) {
         this.jumpBufferUntil = time + JUMP_BUFFER_MS;
-        this.orbEdge = true;
       }
       if (pressed || holding) this.runInputs++;
       // Fixed-timestep accumulator: step physics in constant 1/60 slices, then render
@@ -420,9 +450,9 @@ export class GameScene extends Phaser.Scene {
       return;
     }
     const fx = [];
-    const jump = holding || time <= this.jumpBufferUntil;
-    const alive = stepPlayer(w, this.player, { jump, orb: holding || this.orbEdge }, fx);
-    this.orbEdge = false;
+    // A held button or a recent tap (the buffer) can fire a jump or a jump orb.
+    const live = holding || time <= this.jumpBufferUntil;
+    const alive = stepPlayer(w, this.player, { jump: live, orb: live }, fx);
     for (const e of fx) {
       if (e === 'land') {
         this.squashStretch(1.16, 0.86);
@@ -435,6 +465,13 @@ export class GameScene extends Phaser.Scene {
         this.burst(PLAYER_X, this.player.py, COLOR_PAD, 18, 300, 460);
         audio.pad();
       } else if (e && e.orb) {
+        this.jumpBufferUntil = 0; // the tap is spent on the orb
+        const ov = this.views.get(e.orb.id);
+        if (ov) {
+          const core = ov.gos[0].go;
+          core.setScale(1.4);
+          this.tweens.add({ targets: core, scale: 1, duration: 200, ease: 'Quad.out' });
+        }
         this.burst(e.orb.x + e.orb.w / 2, e.orb.top + e.orb.w / 2, COLOR_ORB, 14, 200, 420);
         audio.orb();
       }
@@ -456,7 +493,7 @@ export class GameScene extends Phaser.Scene {
       else if (e.type === 'flip') {
         const pc = e.o.targetDir === -1 ? COLOR_INVERT : COLOR_RESTORE;
         this.burst(PLAYER_X, this.player.py, pc, 26, 280, 560);
-        this.cameras.main.flash(140, (pc >> 16) & 255, (pc >> 8) & 255, pc & 255);
+        this.flashCam(140, pc);
         audio.flip();
       }
     }
@@ -478,6 +515,7 @@ export class GameScene extends Phaser.Scene {
     this.checkpoint = { steps: w.steps, distance: w.distance, player: p.clone() };
     this.placeCheckpointMarker(w.distance);
     this.burst(PLAYER_X, p.py, COLOR_CHECKPOINT, 10, 140, 380);
+    audio.checkpoint();
   }
 
   placeCheckpointMarker(dist) {
@@ -546,6 +584,8 @@ export class GameScene extends Phaser.Scene {
     for (const v of this.views.values()) {
       const x = v.px + (v.o.x - v.px) * alpha;
       for (const part of v.gos) part.go.x = x + part.dx;
+      // Fade a hint out once it passes the player, so it never pops off at the edge.
+      if (v.hint) v.hint.go.setAlpha(Phaser.Math.Clamp((x + v.hint.dx - 40) / (PLAYER_X - 40), 0, 1));
     }
     if (this.portalView && this.world.portalX != null) {
       const px = this.prevPortalX == null ? this.world.portalX : this.prevPortalX;
@@ -568,8 +608,14 @@ export class GameScene extends Phaser.Scene {
   // Drive the on-beat flash from the real audio scheduler so it lands on the kick.
   pulseBackground() {
     const ph = audio.beatPhase ? audio.beatPhase() : 0;
-    const flash = ph > 0 ? 1 - ph : 0; // bright on the downbeat, decaying to the next
+    const flash = ph > 0 && !this.calm ? 1 - ph : 0; // bright on the downbeat, decaying to the next
     if (this.pulseOverlay) this.pulseOverlay.alpha = 0.06 * flash;
+    // Jump orbs breathe on the beat so they read as "tap here" from across the screen.
+    for (const v of this.views.values()) {
+      if (!v.ring) continue;
+      v.ring.setScale(1 + 0.28 * flash);
+      v.ring.setAlpha(0.25 + 0.6 * flash);
+    }
     const lineA = 0.7 + 0.3 * flash;
     if (this.groundLine) this.groundLine.fillAlpha = lineA;
     if (this.ceilLine) this.ceilLine.fillAlpha = lineA;
@@ -666,6 +712,7 @@ export class GameScene extends Phaser.Scene {
 
   makeView(o) {
     const gos = [];
+    let ring = null;
     if (o.type === 'spike') {
       const w = o.w;
       const h = o.h;
@@ -716,6 +763,10 @@ export class GameScene extends Phaser.Scene {
       c.setStrokeStyle(3, COLOR_ORB, 1);
       this.addGlow(c, COLOR_ORB, 4);
       gos.push({ go: c, dx: ORB_R });
+      ring = this.add.circle(o.x + ORB_R, o.cy, ORB_R + 8);
+      ring.setStrokeStyle(2, COLOR_ORB, 1);
+      ring.setAlpha(this.calm ? 0.5 : 0.25);
+      gos.push({ go: ring, dx: ORB_R });
     } else if (o.type === 'pad') {
       const rect = this.add.rectangle(o.x, o.top, o.w, o.h, COLOR_PAD).setOrigin(0, 0);
       this.addGlow(rect, COLOR_PAD, 5);
@@ -727,13 +778,18 @@ export class GameScene extends Phaser.Scene {
       this.addGlow(gate, color, 6);
       gos.push({ go: gate, dx: o.w / 2 });
     }
-    this.views.set(o.id, { o, px: o.x, gos });
+    const v = { o, px: o.x, gos, ring, hint: null };
+    this.views.set(o.id, v);
+    this.maybeHint(o, v);
   }
 
   destroyView(o) {
     const v = this.views.get(o.id);
     if (!v) return;
-    for (const part of v.gos) part.go.destroy();
+    for (const part of v.gos) {
+      this.tweens.killTweensOf(part.go);
+      part.go.destroy();
+    }
     this.views.delete(o.id);
   }
 
@@ -757,13 +813,19 @@ export class GameScene extends Phaser.Scene {
     this.burst(PLAYER_X, this.player.py, COLOR_SPIKE, 40, 360, 720);
     this.burst(PLAYER_X, this.player.py, COLOR_PLAYER, 20, 220, 720);
     this.playerGo.setVisible(false);
-    this.cameras.main.shake(320, 0.02);
-    this.cameras.main.flash(160, 255, 46, 99);
+    if (!this.calm) this.cameras.main.shake(320, 0.02);
+    this.flashCam(160, 0xff2e63);
+    try {
+      if (!this.calm && navigator.vibrate) navigator.vibrate(35); // Android buzz on crash
+    } catch (e) {
+      /* vibration unsupported */
+    }
 
     const pct = Math.floor(this.world.progress() * 100);
     let isBest = false;
     if (!this.practice) {
       isBest = progress.record(this.levelIndex, pct, false) && pct > 0;
+      if (isBest) audio.newBest();
       this.refreshBestLabel();
     }
     this.showBig(pct + '%', isBest ? 'New best!' : '');
@@ -782,7 +844,7 @@ export class GameScene extends Phaser.Scene {
     audio.stopMusic();
     if (this.trailEmitter) this.trailEmitter.stop();
     this.burst(PLAYER_X, this.player.py, this.accent, 54, 380, 900);
-    this.cameras.main.flash(200, 255, 255, 255);
+    this.flashCam(200, 0xffffff);
     this.progressBar.scaleX = 1;
     this.percentLabel.setText('100%');
     if (this.practice) {
@@ -826,7 +888,7 @@ export class GameScene extends Phaser.Scene {
     this.drawPauseIcon();
     this.acc = 0;
     this.jumpBufferUntil = 0;
-    this.orbEdge = false;
+    this.heldPointers.clear();
     this.pointerHeld = false;
     this.resumeGuard = true;
   }
@@ -848,6 +910,52 @@ export class GameScene extends Phaser.Scene {
       this.bestTick.x = 16 + (BASE_W - 32) * (best / 100);
       this.bestTick.setVisible(best > 0 && best < 100);
     }
+  }
+
+  flashCam(ms, color) {
+    if (this.calm) return;
+    this.cameras.main.flash(ms, (color >> 16) & 255, (color >> 8) & 255, color & 255);
+  }
+
+  // First-run teaching: label the first spike / orb / pad / gravity gate of a run, for
+  // players who have not yet cleared a level that uses it. The label rides with the
+  // obstacle as one of its view parts.
+  maybeHint(o, v) {
+    let key = null;
+    if (o.type === 'spike' && !o.inverted) key = 'spike';
+    else if (o.type === 'orb') key = 'orb';
+    else if (o.type === 'pad') key = 'pad';
+    else if (o.type === 'gravportal' && o.targetDir === -1) key = 'flip';
+    if (!key || this.hinted.has(key)) return;
+    if (!this.practice && progress.attempts(this.levelIndex) > HINT_MAX_ATTEMPTS) return;
+    if (key === 'spike') {
+      if (this.levelIndex !== 0 || progress.cleared(0)) return;
+    } else {
+      const pats = HINT_PATTERNS[key];
+      const learned = LEVELS.some((L, i) => progress.cleared(i) && L.patterns.some((p) => pats.includes(p)));
+      if (learned) return;
+    }
+    this.hinted.add(key);
+    let dx = o.w / 2;
+    let y = GROUND_TOP - 70;
+    if (key === 'orb') y = o.top - 16;
+    else if (key === 'pad') y = GROUND_TOP - 170;
+    else if (key === 'flip') y = CEILING_FLOOR + 60;
+    const t = this.add
+      .text(o.x + dx, y, HINTS[key], {
+        fontFamily: 'Arial, sans-serif',
+        fontSize: '18px',
+        fontStyle: 'bold',
+        color: '#ffffff',
+        stroke: '#0b0b16',
+        strokeThickness: 6,
+        resolution: this.textRes,
+      })
+      .setOrigin(0.5, key === 'flip' ? 0 : 1)
+      .setDepth(4);
+    const part = { go: t, dx };
+    v.gos.push(part);
+    v.hint = part;
   }
 
   addGlow(obj, color, strength) {
@@ -951,12 +1059,12 @@ export class GameScene extends Phaser.Scene {
   // ---- HUD buttons: mute, fullscreen, pause (bottom-right, right to left) -------------
 
   createButtons() {
-    let x = BASE_W - 24;
+    let x = BASE_W - 30;
     this.muteX = x;
     this.muteG = this.add.graphics().setDepth(6);
     this.muteHit = this.add.rectangle(x, BTN_Y, BTN_W, BTN_H, 0x000000, 0.001).setDepth(6);
     this.drawMuteIcon();
-    x -= 40;
+    x -= BTN_STEP;
     // Fullscreen only where the browser supports the Fullscreen API (iPhone Safari does
     // not; those players use Add to Home Screen instead).
     if (this.scale.fullscreen && this.scale.fullscreen.available) {
@@ -964,7 +1072,7 @@ export class GameScene extends Phaser.Scene {
       this.fsG = this.add.graphics().setDepth(6);
       this.fsHit = this.add.rectangle(x, BTN_Y, BTN_W, BTN_H, 0x000000, 0.001).setDepth(6);
       this.drawFullscreenIcon();
-      x -= 40;
+      x -= BTN_STEP;
     }
     this.pauseX = x;
     this.pauseG = this.add.graphics().setDepth(6);
