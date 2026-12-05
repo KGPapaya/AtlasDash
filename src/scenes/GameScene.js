@@ -3,12 +3,12 @@ import { LEVELS } from '../levels.js';
 import { audio } from '../audio.js';
 import { progress } from '../progress.js';
 import { JUMP_BUFFER_MS } from '../input-rules.js';
+import { Backdrop } from '../backdrop.js';
 import { BASE_W, BASE_H, SS_LADDER, getSS, setSS, isCalibrated, setCalibrated } from '../config.js';
 import {
   World,
   Player,
   stepPlayer,
-  makeRng,
   PLAYER_X,
   PLAYER_SIZE,
   HALF,
@@ -46,7 +46,6 @@ const RETRY_GUARD_MS = 220; // ignore taps this soon after death so the fatal ta
 const CP_SPACING = 1100; // px between checkpoints (~1.8s of running)
 const CP_CLEAR_AHEAD = 220;
 
-const COLOR_BG = 0x0b0b16;
 const COLOR_PLAYER = 0x2ee6ff;
 const COLOR_PLAYER_EDGE = 0x0a3d4a; // dark cube outline (defined icon edge)
 const COLOR_PLAYER_INNER = 0xbff6ff; // lighter inner detail square
@@ -147,7 +146,8 @@ export class GameScene extends Phaser.Scene {
     this._fpsFrames = 0;
     this._fpsAccum = 0;
 
-    this.buildBackdrop(width, height);
+    this.backdrop = new Backdrop(this, { accent: this.accent, width, height, floorY: GROUND_TOP });
+    this.pulseOverlay = this.backdrop.pulseOverlay;
 
     const gridKey = 'atlas-grid-w';
     if (!this.textures.exists(gridKey)) {
@@ -603,39 +603,12 @@ export class GameScene extends Phaser.Scene {
     this.setDecorX(this.decorX + SPEED * (ms / 1000));
   }
 
-  // Place every scrolling decorative layer for a scroll offset of `x` px. Each layer
-  // moves at its own fraction of the world speed: the further away, the slower.
+  // Place every scrolling decorative layer for a scroll offset of `x` px.
   setDecorX(x) {
     this.decorX = x;
     if (this.groundGrid) this.groundGrid.tilePositionX = x;
     if (this.ceilGrid) this.ceilGrid.tilePositionX = x;
-    for (const l of this.parallax) l.go.tilePositionX = x * l.f;
-    this.drawFloorFan();
-  }
-
-  // Receding floor between the horizon and the play floor: fixed cross lines plus
-  // lines fanning out from the vanishing point that sweep sideways as you run.
-  drawFloorFan() {
-    const g = this.floorFan;
-    if (!g) return;
-    g.clear();
-    const top = this.horizon;
-    const H = GROUND_TOP - top;
-    const cx = BASE_W / 2;
-    const S = 96; // spacing where the lines meet the play floor
-    const off = (this.decorX * 0.55) % S;
-    g.lineStyle(1.5, this.accent, 0.26);
-    for (let k = -34; k <= 34; k++) {
-      const xb = cx + k * S - off;
-      const spread = Math.abs(xb - cx);
-      // Start where the line enters the screen, and never in the haze at the horizon.
-      const t0 = Math.max(0.06, spread > cx ? cx / spread : 0);
-      if (t0 >= 1) continue;
-      g.beginPath();
-      g.moveTo(cx + (xb - cx) * t0, top + H * t0);
-      g.lineTo(xb, GROUND_TOP);
-      g.strokePath();
-    }
+    this.backdrop.setX(x);
   }
 
   // Drive the on-beat flash from the real audio scheduler so it lands on the kick.
@@ -653,12 +626,7 @@ export class GameScene extends Phaser.Scene {
     if (this.groundLine) this.groundLine.fillAlpha = lineA;
     if (this.ceilLine) this.ceilLine.fillAlpha = lineA;
     if (this.portalCore) this.portalCore.fillAlpha = 0.5 + 0.45 * flash;
-    // Stars twinkle slowly, the two layers out of phase.
-    if (this.stars && !this.calm) {
-      const s = Math.sin(this.time.now * 0.0012);
-      this.stars[0].alpha = 0.6 + 0.3 * s;
-      this.stars[1].alpha = 0.6 - 0.3 * s;
-    }
+    if (!this.calm) this.backdrop.twinkle(this.time.now);
   }
 
   // Subtle squash/stretch (visual only; never touches the hurt box).
@@ -1086,140 +1054,6 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  // Synthwave backdrop, back to front: gradient sky, twinkling stars, outrun sun, two
-  // skyline layers that drift at different speeds, a receding grid floor up to the
-  // horizon, and a beat-driven glow. All dim and behind the play plane so hazards stay
-  // readable. Every scrolling layer is a tileSprite or one redrawn Graphics, so the
-  // whole backdrop costs a handful of draw calls.
-  buildBackdrop(width, height) {
-    const horizon = Math.round(height * 0.46);
-    this.horizon = horizon;
-    this.decorX = 0;
-    this.parallax = [];
-    const sky = this.add.graphics().setDepth(-30);
-    const mid = mix(0x150b2e, this.accent, 0.12);
-    sky.fillGradientStyle(COLOR_BG, COLOR_BG, mid, mid, 1);
-    sky.fillRect(0, 0, width, horizon);
-    sky.fillGradientStyle(mid, mid, 0x09060f, 0x09060f, 1);
-    sky.fillRect(0, horizon, width, height - horizon);
-
-    this.makeBackdropTextures(horizon);
-    this.stars = ['atlas-stars-a', 'atlas-stars-b'].map((key) => {
-      const s = this.add.tileSprite(0, 0, width, horizon, key).setOrigin(0, 0).setDepth(-29);
-      s.setAlpha(0.6);
-      this.parallax.push({ go: s, f: 0.01 });
-      return s;
-    });
-
-    this.buildSun(width / 2, Math.round(height * 0.3), 66);
-
-    const far = this.add.tileSprite(0, horizon, width, 70, 'atlas-sky-far').setOrigin(0, 1).setDepth(-27.5);
-    far.setTint(mix(0x120d24, this.accent, 0.16));
-    this.parallax.push({ go: far, f: 0.03 });
-    const near = this.add.tileSprite(0, horizon, width, 100, 'atlas-sky-near').setOrigin(0, 1).setDepth(-27);
-    near.setTint(mix(0x07050f, this.accent, 0.05));
-    this.parallax.push({ go: near, f: 0.08 });
-    const lit = this.add.tileSprite(0, horizon, width, 100, 'atlas-sky-lit').setOrigin(0, 1).setDepth(-26.9);
-    lit.setTint(mix(this.accent, 0xffffff, 0.35));
-    lit.setAlpha(0.5);
-    this.parallax.push({ go: lit, f: 0.08 });
-
-    // Receding floor: fixed cross lines (drawn once) bunching toward the horizon, then
-    // the sweeping fan lines (redrawn as you run), then a haze that hides the seam.
-    const rows = this.add.graphics().setDepth(-26.5);
-    const H = GROUND_TOP - horizon;
-    for (let i = 1; i <= 16; i++) {
-      const d = 1 + i * 0.45;
-      rows.lineStyle(1.5, this.accent, 0.3 / Math.sqrt(d));
-      const y = horizon + H / d;
-      rows.beginPath();
-      rows.moveTo(0, y);
-      rows.lineTo(width, y);
-      rows.strokePath();
-    }
-    this.floorFan = this.add.graphics().setDepth(-26.4);
-    const haze = this.add.graphics().setDepth(-26.3);
-    haze.fillGradientStyle(mid, mid, mid, mid, 0.95, 0.95, 0, 0);
-    haze.fillRect(0, horizon, width, 46);
-    this.add.rectangle(width / 2, horizon, width, 2, this.accent, 0.45).setDepth(-26.2);
-
-    this.pulseOverlay = this.add
-      .rectangle(0, 0, width, height, this.accent, 0)
-      .setOrigin(0, 0)
-      .setDepth(-25);
-  }
-
-  // White textures for the stars and skylines, made once per page and tinted per level.
-  // Seeded so the skyline is the same every visit. 960 wide = one screen, so the repeat
-  // never shows inside a single view.
-  makeBackdropTextures(horizon) {
-    if (this.textures.exists('atlas-sky-lit')) return;
-    const W = BASE_W;
-    const rand = makeRng(0x5eed1e5);
-    const g = this.make.graphics({ x: 0, y: 0, add: false });
-    for (const key of ['atlas-stars-a', 'atlas-stars-b']) {
-      g.clear();
-      for (let i = 0; i < 40; i++) {
-        const x = rand() * W;
-        const y = rand() * (horizon - 30);
-        const big = rand() < 0.2;
-        g.fillStyle(0xffffff, big ? 0.9 : 0.35 + rand() * 0.4);
-        g.fillRect(Math.round(x), Math.round(y), big ? 2 : 1, big ? 2 : 1);
-      }
-      g.generateTexture(key, W, horizon);
-    }
-    // Far skyline: lower, wider blocks.
-    g.clear();
-    g.fillStyle(0xffffff, 1);
-    for (let x = 0; x < W; ) {
-      const w = 26 + Math.floor(rand() * 44);
-      const h = 18 + Math.floor(rand() * 46);
-      g.fillRect(x, 70 - h, Math.min(w, W - x) + 1, h);
-      x += w;
-    }
-    g.generateTexture('atlas-sky-far', W, 70);
-    // Near skyline (silhouette) and its lit windows, laid out from the same buildings.
-    const buildings = [];
-    for (let x = 0; x < W; ) {
-      const w = 30 + Math.floor(rand() * 50);
-      const h = rand() < 0.15 ? 8 + Math.floor(rand() * 14) : 34 + Math.floor(rand() * 62);
-      buildings.push({ x, w: Math.min(w, W - x), h });
-      x += w + (rand() < 0.3 ? 6 + Math.floor(rand() * 18) : 0);
-    }
-    g.clear();
-    g.fillStyle(0xffffff, 1);
-    for (const b of buildings) {
-      g.fillRect(b.x, 100 - b.h, b.w, b.h);
-      if (b.h > 60 && rand() < 0.4) g.fillRect(b.x + b.w / 2 - 1, 100 - b.h - 10, 2, 10); // antenna
-    }
-    g.generateTexture('atlas-sky-near', W, 100);
-    g.clear();
-    g.fillStyle(0xffffff, 1);
-    for (const b of buildings) {
-      if (b.h < 30) continue;
-      for (let y = 100 - b.h + 8; y < 96; y += 7) {
-        for (let x = b.x + 5; x < b.x + b.w - 5; x += 6) {
-          if (rand() < 0.16) g.fillRect(x, y, 2, 3);
-        }
-      }
-    }
-    g.generateTexture('atlas-sky-lit', W, 100);
-    g.destroy();
-  }
-
-  buildSun(cx, cy, r) {
-    const col = mix(this.accent, 0xff9d5c, 0.35);
-    const g = this.add.graphics().setDepth(-28);
-    g.fillStyle(col, 0.5);
-    const step = 4;
-    for (let y = -r; y <= r; y += step) {
-      if (y > r * 0.2 && Math.floor(y / step) % 2 === 0) continue; // outrun scanline gaps
-      const hw = Math.sqrt(Math.max(0, r * r - y * y));
-      g.fillRect(cx - hw, cy + y, hw * 2, step - 1);
-    }
-    this.addGlow(g, col, 3);
-  }
-
   // One-shot particle burst at (x,y); cleans itself up after the particles fade.
   burst(x, y, color, count, speed = 260, lifespan = 600) {
     const e = this.add
@@ -1383,14 +1217,4 @@ export class GameScene extends Phaser.Scene {
       g.fillRect(x + 3, y - 9, 5, 18);
     }
   }
-}
-
-function mix(a, b, t) {
-  const ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
-  const br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
-  return (
-    (Math.round(ar + (br - ar) * t) << 16) |
-    (Math.round(ag + (bg - ag) * t) << 8) |
-    Math.round(ab + (bb - ab) * t)
-  );
 }

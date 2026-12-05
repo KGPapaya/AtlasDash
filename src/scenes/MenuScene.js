@@ -3,10 +3,11 @@ import { LEVELS } from '../levels.js';
 import { audio } from '../audio.js';
 import { progress } from '../progress.js';
 import { BASE_W, BASE_H, getSS } from '../config.js';
+import { Backdrop } from '../backdrop.js';
 
-const COLOR_BG = 0x0b0b16;
 const COLOR_TITLE = 0x2ee6ff;
-const BLOCK = 40;
+// The menu city is pink so the sun behind the cyan title contrasts with the letters.
+const COLOR_CITY = 0xff3fa4;
 
 const COLS = 5;
 const CARD_W = 150;
@@ -43,32 +44,18 @@ export class MenuScene extends Phaser.Scene {
     this.cameras.main.setZoom(getSS());
     this.cameras.main.centerOn(BASE_W / 2, BASE_H / 2);
 
-    const sky = this.add.graphics().setDepth(-30);
-    const mid = mix(0x150b2e, COLOR_TITLE, 0.1);
-    sky.fillGradientStyle(COLOR_BG, COLOR_BG, mid, mid, 1);
-    sky.fillRect(0, 0, width, Math.round(height * 0.5));
-    sky.fillGradientStyle(mid, mid, 0x09060f, 0x09060f, 1);
-    sky.fillRect(0, Math.round(height * 0.5), width, height);
-
-    const gridKey = 'atlas-grid-w';
-    if (!this.textures.exists(gridKey)) {
-      const g = this.make.graphics({ x: 0, y: 0, add: false });
-      g.lineStyle(1, 0xffffff, 1);
-      g.strokeRect(0, 0, BLOCK, BLOCK);
-      g.generateTexture(gridKey, BLOCK, BLOCK);
-      g.destroy();
-    }
-    this.grid = this.add
-      .tileSprite(0, 0, width, height, gridKey)
-      .setOrigin(0, 0)
-      .setAlpha(0.12)
-      .setDepth(-10);
-    this.grid.setTint(COLOR_TITLE);
-
-    this.pulseOverlay = this.add
-      .rectangle(0, 0, width, height, COLOR_TITLE, 0)
-      .setOrigin(0, 0)
-      .setDepth(-25);
+    // The same city as the game, drifting slowly past. The horizon
+    // sits just under the title so the skyline and sun frame it instead of hiding
+    // behind the level cards.
+    this.backdrop = new Backdrop(this, {
+      accent: COLOR_CITY,
+      width,
+      height,
+      floorY: height,
+      horizon: GRID_TOP - 8,
+      sun: { y: 72, r: 70 },
+    });
+    this.drift = 0;
     this.applyCameraFx();
 
     const title = this.add
@@ -85,6 +72,7 @@ export class MenuScene extends Phaser.Scene {
     // Mode switch: Normal saves your best %; Practice respawns you at checkpoints.
     this.modeChips = ['Normal', 'Practice'].map((name, i) => {
       const cx = width / 2 + (i === 0 ? -68 : 68);
+      this.add.rectangle(cx, 116, 124, 30, 0x07060d, 0.62); // dark glass over the city
       const box = this.add.rectangle(cx, 116, 124, 30, COLOR_TITLE, 0.08).setStrokeStyle(2, COLOR_TITLE, 0.6);
       const txt = this.add
         .text(cx, 116, name, {
@@ -121,6 +109,8 @@ export class MenuScene extends Phaser.Scene {
       const cy = GRID_TOP + CARD_H / 2 + r * (CARD_H + GAP_Y);
       const accent = LEVELS[i].accent;
 
+      // Dark glass behind each card so its text reads over the city.
+      const back = this.add.rectangle(cx, cy, CARD_W, CARD_H, 0x07060d, 0.62);
       const fill = this.add.rectangle(cx, cy, CARD_W, CARD_H, accent, 0.1);
       fill.setStrokeStyle(2, accent, 0.9);
       this.addGlow(fill, accent, 2);
@@ -180,7 +170,7 @@ export class MenuScene extends Phaser.Scene {
       });
       fill.on('pointerdown', () => this.launch(i));
 
-      this.cards.push({ fill, label, num, accent, extras, cx, cy });
+      this.cards.push({ back, fill, label, num, accent, extras, cx, cy });
     }
 
     this.add
@@ -237,6 +227,7 @@ export class MenuScene extends Phaser.Scene {
       const sel = i === this.selIndex;
       card.fill.setFillStyle(card.accent, sel ? 0.22 : 0.08);
       card.fill.setStrokeStyle(sel ? 4 : 2, card.accent, sel ? 1 : 0.9);
+      card.back.setScale(sel ? 1.06 : 1);
       card.fill.setScale(sel ? 1.06 : 1);
       card.num.setScale(sel ? 1.06 : 1);
       card.label.setScale(sel ? 1.06 : 1);
@@ -273,10 +264,13 @@ export class MenuScene extends Phaser.Scene {
     this.scene.start('GameScene', { level: i, practice: this.practice });
   }
 
-  update(time) {
+  update(time, delta) {
     const p = 0.5 + 0.5 * Math.sin((time / 1000) * Math.PI * 2 * (130 / 60));
-    if (this.pulseOverlay && !this.calm) this.pulseOverlay.alpha = 0.05 * p; // off under reduced motion
-    this.grid.tilePositionX += 0.6;
+    if (this.calm) return; // reduced motion: a still city, no pulse
+    this.backdrop.pulseOverlay.alpha = 0.05 * p;
+    this.backdrop.twinkle(time);
+    this.drift += 36 * (delta / 1000); // px per second, same on 60Hz and 120Hz screens
+    this.backdrop.setX(this.drift);
   }
 
   applyCameraFx() {
@@ -388,14 +382,4 @@ export class MenuScene extends Phaser.Scene {
 
 function hexColor(n) {
   return '#' + n.toString(16).padStart(6, '0');
-}
-
-function mix(a, b, t) {
-  const ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
-  const br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
-  return (
-    (Math.round(ar + (br - ar) * t) << 16) |
-    (Math.round(ag + (bg - ag) * t) << 8) |
-    Math.round(ab + (bb - ab) * t)
-  );
 }
